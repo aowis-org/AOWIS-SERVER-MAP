@@ -58,11 +58,27 @@ struct TerrainGeographicBox
 };
 
 // Source-precision DEM window sampled at georeferenced cell centres. Map owns
-// providers/cache; clients own their analysis grids. No renderer heightfields.
+// providers/cache; callers may define an analysis grid or request the native
+// source lattice. Neither mode reads normalized renderer heightfields.
 struct TerrainAnalysisGridRequest
 {
     QString dataset;
     TerrainGeographicBox bounds;
+    int columns = 0;
+    int rows = 0;
+    // Native mode snaps the requested bounds to the provider's source lattice.
+    // columns/rows are the maximum permitted output dimensions in this mode.
+    bool native_aligned = false;
+};
+
+// Coordinates denote sample centres, not the north-west cell corner.
+// Positive steps; rows advance south, columns advance east (EPSG:4326).
+struct TerrainNativeGridGeometry
+{
+    double first_longitude_deg = 0.0;
+    double first_latitude_deg = 0.0;
+    double step_lon_deg = 0.0;
+    double step_lat_deg = 0.0;
     int columns = 0;
     int rows = 0;
 };
@@ -74,6 +90,7 @@ struct TerrainAnalysisGridResult
     TerrainVerticalDatum vertical_datum = TerrainVerticalDatum::Unknown;
     TerrainDataOrigin origin = TerrainDataOrigin::Unknown;
     QString error_message;
+    std::optional<TerrainNativeGridGeometry> native_geometry;
 };
 
 struct TerrainSourceDeletionResult

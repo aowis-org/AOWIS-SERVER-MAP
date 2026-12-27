@@ -205,6 +205,21 @@ bool analysisGridSourceAddresses(const TerrainAnalysisGridRequest &request,
                                  QHash<QString, CopernicusSourceAddress> *addresses)
 {
     const TerrainGeographicBox &box = request.bounds;
+    if (request.native_aligned)
+    {
+        // Acquire source cells intersecting the window plus the possible
+        // nearest sample across a source boundary. No raster IO on HTTP thread.
+        const int west = qMax(-180, int(std::floor(box.west_deg)));
+        const int east = qMin(179, int(std::floor(box.east_deg + MaximumSourceHalfPixelLongitudeDeg)));
+        const int south = qMax(-90, int(std::floor(box.south_deg - MaximumSourceHalfPixelLatitudeDeg)));
+        const int north = qMin(89, sourceSouthForLatitude(box.north_deg));
+        if ((east - west + 1) * (north - south + 1) > MaximumAnalysisGridSourceCells)
+            return false;
+        for (int y = south; y <= north; ++y)
+            for (int x = west; x <= east; ++x)
+                insertSourceAddress(addresses, {y, x});
+        return true;
+    }
     const double longitude_step = (box.east_deg - box.west_deg) / double(request.columns);
     const double latitude_step = (box.north_deg - box.south_deg) / double(request.rows);
     for (int row = 0; row < request.rows; ++row)
@@ -2291,6 +2306,83 @@ TerrainAnalysisGridResult CopernicusTerrainProvider::fetchAnalysisGrid(
                                request_generation,
                                this->connect_timeout_ms, this->inactivity_timeout_ms,
                                this->download_deadline_ms);
+    if (request.native_aligned)
+    {
+        // Native spacing comes from the actual source raster dimensions, not
+        // the nominal resolution in metres or the normalized terrain pyramid.
+        double dx = 0.0, dy = 0.0;
+        if (!rasters.pixelSizeAt((box.north_deg + box.south_deg) * 0.5,
+                                 (box.west_deg + box.east_deg) * 0.5, &dx, &dy))
+        {
+            result.status = rasters.fatalStatus().value_or(TerrainProviderFetchStatus::SourceUnavailable);
+            result.error_message = rasters.fatalStatus().has_value() ? rasters.fatalErrorMessage()
+                : QStringLiteral("No native DEM grid at the requested window");
+            return result;
+        }
+
+        // Every source's NW sample lies on the integer-degree lattice.
+        // Select all sample footprints with positive overlap with the box.
+        // Work in integer sample indices, with y increasing southward.
+        const auto first = [](double coordinate, double step) {
+            return std::int64_t(std::floor(coordinate / step + 0.5 + 1e-8));
+        };
+        const auto end = [](double coordinate, double step) {
+            return std::int64_t(std::ceil(coordinate / step + 0.5 - 1e-8));
+        };
+        const auto x0 = first(box.west_deg, dx);
+        const auto y0 = first(-box.north_deg, dy);
+        const auto x1 = end(box.east_deg, dx);
+        const auto y1 = end(-box.south_deg, dy);
+        if (x1 <= x0 || y1 <= y0 || x1 - x0 > request.columns || y1 - y0 > request.rows ||
+            x0 * dx < -180.0 || (x1 - 1) * dx >= 180.0)
+        {
+            result.status = TerrainProviderFetchStatus::UnsupportedAddress;
+            result.error_message = QStringLiteral("Native DEM window exceeds sample limits or crosses the antimeridian; split the window");
+            return result;
+        }
+        const TerrainNativeGridGeometry geometry{x0 * dx, -y0 * dy, dx, dy,
+                                                   int(x1 - x0), int(y1 - y0)};
+        result.elevations_m.resize(geometry.columns * geometry.rows);
+        for (int row = 0; row < geometry.rows; ++row)
+        {
+            const double latitude = -(y0 + row) * dy;
+            for (int column = 0; column < geometry.columns; ++column)
+            {
+                const double raw_longitude = (x0 + column) * dx;
+                const double longitude = std::abs(raw_longitude - std::round(raw_longitude)) < 1e-12
+                    ? std::round(raw_longitude) : raw_longitude;
+                double sample_dx = 0.0, sample_dy = 0.0;
+                // Refuse to mix source lattices or infer spacing from an absent
+                // source. Consumers can split at the source-grid boundary.
+                if (!rasters.pixelSizeAt(latitude, longitude, &sample_dx, &sample_dy) ||
+                    sample_dx != dx || sample_dy != dy)
+                {
+                    result.status = rasters.fatalStatus().value_or(
+                        sample_dx == 0.0 ? TerrainProviderFetchStatus::SourceUnavailable
+                                         : TerrainProviderFetchStatus::UnsupportedAddress);
+                    result.error_message = rasters.fatalStatus().has_value() ? rasters.fatalErrorMessage()
+                        : QStringLiteral("Native DEM window contains missing source coverage or different native grid spacing; split the window");
+                    result.elevations_m.clear();
+                    return result;
+                }
+                const auto elevation = rasters.sampleNative(latitude, longitude);
+                if (rasters.fatalStatus().has_value())
+                {
+                    result.status = *rasters.fatalStatus();
+                    result.error_message = rasters.fatalErrorMessage();
+                    result.elevations_m.clear();
+                    return result;
+                }
+                result.elevations_m[row * geometry.columns + column] =
+                    elevation.value_or(std::numeric_limits<float>::quiet_NaN());
+            }
+        }
+        result.native_geometry = geometry;
+        result.status = TerrainProviderFetchStatus::Ready;
+        result.vertical_datum = TerrainVerticalDatum::Egm2008;
+        result.origin = rasters.downloadedAnySource() ? TerrainDataOrigin::Remote : TerrainDataOrigin::Cache;
+        return result;
+    }
     const double longitude_step = (box.east_deg - box.west_deg) / double(request.columns);
     const double latitude_step = (box.north_deg - box.south_deg) / double(request.rows);
     result.elevations_m.resize(request.columns * request.rows);

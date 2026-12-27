@@ -1127,7 +1127,7 @@ QFuture<QHttpServerResponse> Server::submitTerrainGrid(
     {
         return QString::number(value == 0.0 ? 0.0 : value, 'g', 17);
     };
-    const QString key = request.dataset + QLatin1Char('/') +
+    const QString key = (request.native_aligned ? QStringLiteral("native/") : QStringLiteral("analysis/")) + request.dataset + QLatin1Char('/') +
         number(request.bounds.west_deg) + QLatin1Char('/') +
         number(request.bounds.south_deg) + QLatin1Char('/') +
         number(request.bounds.east_deg) + QLatin1Char('/') +
@@ -1140,7 +1140,7 @@ QFuture<QHttpServerResponse> Server::submitTerrainGrid(
     // serializing, so reserving only the float output undercounts peak use.
     const std::uint64_t estimated_bytes =
         std::uint64_t(request.columns) * std::uint64_t(request.rows) *
-        (sizeof(float) + sizeof(float));
+        (sizeof(float) + sizeof(float)) + (request.native_aligned ? 4096 : 0);
     const bool remote_job = this->terrain_data->gridNeedsRemoteAcquisition(request);
     bool admitted = existing;
     if (!existing && !this->shutting_down &&
@@ -1201,15 +1201,45 @@ QFuture<QHttpServerResponse> Server::submitTerrainGrid(
         // Serialize once for all waiting responses. Input dimensions are
         // bounded by the route to 512x512 (at most 1 MiB of floats).
         QByteArray bytes;
+        qsizetype payload_offset = 0;
+        if (request.native_aligned && result.status == Aowis::Map::TerrainProviderFetchStatus::Ready)
+        {
+            if (!result.native_geometry.has_value())
+            {
+                result.status = Aowis::Map::TerrainProviderFetchStatus::UnsupportedDataset;
+                result.error_message = QStringLiteral("Dataset does not support native-grid windows");
+            }
+            else
+            {
+                const auto &g = *result.native_geometry;
+                const QJsonObject metadata{
+                    {QStringLiteral("dataset"), request.dataset},
+                    {QStringLiteral("horizontal_crs"), QStringLiteral("EPSG:4326")},
+                    {QStringLiteral("vertical_datum"), Aowis::Map::terrainVerticalDatumId(result.vertical_datum)},
+                    {QStringLiteral("first_longitude_deg"), g.first_longitude_deg},
+                    {QStringLiteral("first_latitude_deg"), g.first_latitude_deg},
+                    {QStringLiteral("step_lon_deg"), g.step_lon_deg},
+                    {QStringLiteral("step_lat_deg"), g.step_lat_deg},
+                    {QStringLiteral("columns"), g.columns},
+                    {QStringLiteral("rows"), g.rows},
+                    {QStringLiteral("nodata"), QStringLiteral("NaN")}
+                };
+                const QByteArray json = QJsonDocument(metadata).toJson(QJsonDocument::Compact);
+                bytes.resize(4);
+                qToLittleEndian(quint32(json.size()), bytes.data());
+                bytes.append(json);
+                payload_offset = bytes.size();
+            }
+        }
         if (result.status == Aowis::Map::TerrainProviderFetchStatus::Ready)
         {
-            bytes.resize(result.elevations_m.size() * qsizetype(sizeof(float)));
+            bytes.resize(payload_offset + result.elevations_m.size() * qsizetype(sizeof(float)));
             for (qsizetype index = 0; index < result.elevations_m.size(); ++index)
             {
                 const float value = result.elevations_m.at(index);
                 quint32 bits = 0;
                 std::memcpy(&bits, &value, sizeof(bits));
-                qToLittleEndian(bits, bytes.data() + index * qsizetype(sizeof(float)));
+                qToLittleEndian(bits, bytes.data() + payload_offset + index * qsizetype(sizeof(float)));
             }
         }
         const Aowis::Map::TerrainProviderFetchStatus result_status = result.status;
@@ -1220,7 +1250,7 @@ QFuture<QHttpServerResponse> Server::submitTerrainGrid(
         this->terrain_admission.release();
         QMetaObject::invokeMethod(this,
             [this, key, estimated_bytes, cancellation, result_status,
-             error_message = std::move(error_message), bytes = std::move(bytes)]() mutable
+             error_message = std::move(error_message), bytes = std::move(bytes), native = request.native_aligned]() mutable
         {
             if (this->grid_cancellations.value(key) != cancellation)
             {
@@ -1236,7 +1266,8 @@ QFuture<QHttpServerResponse> Server::submitTerrainGrid(
                 if (result_status == Aowis::Map::TerrainProviderFetchStatus::Ready)
                 {
                     waiter->addResult(QHttpServerResponse(
-                        QByteArrayLiteral("application/vnd.aowis.dem-f32le"), bytes));
+                        native ? QByteArrayLiteral("application/vnd.aowis.native-dem-v1")
+                               : QByteArrayLiteral("application/vnd.aowis.dem-f32le"), bytes));
                 }
                 else
                 {
@@ -1927,9 +1958,8 @@ void Server::setupRoutes()
 
     // Source-grade DEM windows: identical values/semantics to TerrainData::analysisGrid().
     // No .aowterrain normalization or rendered-tile quantization is involved.
-    this->http.route("/terrain/v1/analysis/grid",
-                     QHttpServerRequest::Method::Get,
-                     [this](const QHttpServerRequest &request) -> QFuture<QHttpServerResponse>
+    const auto grid_handler = [this](const QHttpServerRequest &request, bool native)
+        -> QFuture<QHttpServerResponse>
     {
         const QUrlQuery query(request.url());
         const QStringList names = { QStringLiteral("west"), QStringLiteral("south"),
@@ -1945,16 +1975,17 @@ void Server::setupRoutes()
         }
         bool columns_ok = false;
         bool rows_ok = false;
-        const int columns = query.queryItemValue(QStringLiteral("columns")).toInt(&columns_ok);
-        const int rows = query.queryItemValue(QStringLiteral("rows")).toInt(&rows_ok);
-        valid = valid && columns_ok && rows_ok &&
+        const int columns = native ? 512 : query.queryItemValue(QStringLiteral("columns")).toInt(&columns_ok);
+        const int rows = native ? 512 : query.queryItemValue(QStringLiteral("rows")).toInt(&rows_ok);
+        valid = valid && (native || (columns_ok && rows_ok)) &&
             columns >= 1 && columns <= 512 && rows >= 1 && rows <= 512 &&
             values[0] >= -180.0 && values[2] <= 180.0 && values[0] < values[2] &&
             values[1] >= -85.0 && values[3] <= 85.0 && values[1] < values[3];
         if (!valid)
         {
             return makeReadyResponse(QHttpServerResponse(
-                "Invalid grid request; supply WGS84 west,south,east,north and 1..512 columns,rows",
+                native ? "Invalid native grid request; supply WGS84 west,south,east,north"
+                       : "Invalid grid request; supply WGS84 west,south,east,north and 1..512 columns,rows",
                 QHttpServerResponse::StatusCode::BadRequest));
         }
         Aowis::Map::TerrainAnalysisGridRequest grid_request;
@@ -1964,8 +1995,19 @@ void Server::setupRoutes()
         grid_request.bounds = {values[0], values[1], values[2], values[3]};
         grid_request.columns = columns;
         grid_request.rows = rows;
+        grid_request.native_aligned = native;
         return submitTerrainGrid(grid_request, &request);
+    };
+    this->http.route("/terrain/v1/analysis/grid", QHttpServerRequest::Method::Get,
+                     [grid_handler](const QHttpServerRequest &request) -> QFuture<QHttpServerResponse> {
+        return grid_handler(request, false);
     });
+    this->http.route("/terrain/v1/native/grid", QHttpServerRequest::Method::Get,
+                     [grid_handler](const QHttpServerRequest &request) -> QFuture<QHttpServerResponse> {
+        return grid_handler(request, true);
+    });
+    this->http.route("/terrain/v1/native/grid", QHttpServerRequest::Method::Options,
+                     []() { return makeOptionsResponse(); });
 
     this->http.route("/terrain/v1/analysis/grid",
                      QHttpServerRequest::Method::Options,

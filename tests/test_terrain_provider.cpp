@@ -72,7 +72,8 @@ QString copernicusSourcePath(const Aowis::Map::TerrainData &terrain_data)
             "copernicus/glo30/Copernicus_DSM_COG_10_N50_00_E008_00_DEM.tif"));
 }
 
-bool writeSyntheticCopernicusSource(const QString &path, QString *error_message)
+bool writeSyntheticCopernicusSource(const QString &path, QString *error_message,
+                                     uint32_t Width = 128)
 {
     const QFileInfo file_info(path);
     QDir directory;
@@ -90,7 +91,6 @@ bool writeSyntheticCopernicusSource(const QString &path, QString *error_message)
         return false;
     }
 
-    constexpr uint32_t Width = 128;
     constexpr uint32_t Height = 128;
     constexpr uint32_t TileWidth = 64;
     constexpr uint32_t TileHeight = 64;
@@ -380,6 +380,82 @@ int main()
         if (!require(terrain_data.analysisGrid(nearest_request, false).status ==
                          TerrainProviderFetchStatus::SourceUnavailable,
                      "Native DEM window clamped instead of reading the east neighbour cell"))
+            return 1;
+    }
+
+    // Native windows preserve the original lattice instead of sizing the
+    // output from the selection. Shifted, overlapping windows must agree.
+    {
+        TerrainAnalysisGridRequest native;
+        native.dataset = QStringLiteral("copernicus-glo30");
+        native.columns = native.rows = 512;
+        native.native_aligned = true;
+        constexpr double step = 1.0 / 128.0;
+        native.bounds = {8.0 + 4.1 * step, 51.0 - 9.2 * step,
+                         8.0 + 6.9 * step, 51.0 - 7.1 * step};
+        const auto first = terrain_data.analysisGrid(native, false);
+        if (!require(first.status == TerrainProviderFetchStatus::Ready &&
+                     first.native_geometry.has_value(), "Native aligned window failed"))
+            return 1;
+        const auto &g = *first.native_geometry;
+        if (!require(g.columns == 4 && g.rows == 3 &&
+                     g.first_longitude_deg == 8.0 + 4 * step &&
+                     g.first_latitude_deg == 51.0 - 7 * step &&
+                     g.step_lon_deg == step && g.step_lat_deg == step &&
+                     first.elevations_m.size() == 12,
+                     "Native aligned window geometry incorrect"))
+            return 1;
+        for (int row = 0; row < g.rows; ++row)
+            for (int col = 0; col < g.columns; ++col)
+                if (!require(first.elevations_m.at(row * g.columns + col) ==
+                             1000.0f + float(7 + row) * 2.0f + float(4 + col) * 0.5f,
+                             "Native aligned sample changed elevation"))
+                    return 1;
+        native.bounds = {8.0 + 5.2 * step, 51.0 - 9.2 * step,
+                         8.0 + 7.8 * step, 51.0 - 8.2 * step};
+        const auto second = terrain_data.analysisGrid(native, false);
+        if (!require(second.status == TerrainProviderFetchStatus::Ready &&
+                     second.native_geometry.has_value() &&
+                     second.native_geometry->first_longitude_deg == 8.0 + 5 * step &&
+                     second.native_geometry->first_latitude_deg == 51.0 - 8 * step &&
+                     second.elevations_m.at(0) == first.elevations_m.at(g.columns + 1),
+                     "Overlapping native aligned windows disagree"))
+            return 1;
+        native.columns = 1;
+        if (!require(terrain_data.analysisGrid(native, false).status ==
+                     TerrainProviderFetchStatus::UnsupportedAddress,
+                     "Native output dimension limit ignored"))
+            return 1;
+        native.columns = 512;
+
+        // A seam with matching lattice spacing is seamless, but a seam with
+        // different native longitude spacing must not silently resample.
+        QString east_source = source_path;
+        east_source.replace(QStringLiteral("E008"), QStringLiteral("E009"));
+        if (!require(writeSyntheticCopernicusSource(east_source, &error_message),
+                     "Could not create adjacent native DEM fixture"))
+            return 1;
+        native.bounds = {9.0 - 1.2 * step, 51.0 - 8.2 * step,
+                         9.0 + 1.2 * step, 51.0 - 7.8 * step};
+        const auto seam = terrain_data.analysisGrid(native, false);
+        if (!require(seam.status == TerrainProviderFetchStatus::Ready &&
+                     seam.native_geometry.has_value() &&
+                     seam.native_geometry->columns == 3 &&
+                     seam.native_geometry->rows == 1 &&
+                     seam.elevations_m.at(0) == 1000.0f + 16.0f + 127 * 0.5f &&
+                     seam.elevations_m.at(1) == 1016.0f &&
+                     seam.elevations_m.at(2) == 1016.5f,
+                     "Native seam sample positions incorrect"))
+            return 1;
+        if (!require(QFile::remove(east_source) &&
+                     writeSyntheticCopernicusSource(east_source, &error_message, 64),
+                     "Could not create different-spacing native DEM fixture"))
+            return 1;
+        const auto mixed = terrain_data.analysisGrid(native, false);
+        if (!require(mixed.status == TerrainProviderFetchStatus::UnsupportedAddress,
+                     "Mixed native spacing should be rejected"))
+            return 1;
+        if (!require(QFile::remove(east_source), "Could not clean up native fixture"))
             return 1;
     }
 

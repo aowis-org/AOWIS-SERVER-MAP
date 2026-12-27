@@ -5,6 +5,12 @@
 #include <QElapsedTimer>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QtEndian>
+#include <tiffio.h>
+#include <cstring>
 #include <QSaveFile>
 #include <QEventLoop>
 #include <QNetworkAccessManager>
@@ -186,6 +192,80 @@ int main(int argc, char **argv)
     {
         std::cerr << "Failed to start test server\n";
         return 1;
+    }
+
+    // Successful native HTTP windows carry a self-describing header and
+    // unmodified source floats. Use a temporary cached source, then remove it
+    // before the existing offline admission/lifecycle tests.
+    {
+        const QString path = QDir(config.terrain_cache_directory).filePath(
+            QStringLiteral("providers/copernicus/glo30/Copernicus_DSM_COG_10_N50_00_E008_00_DEM.tif"));
+        if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+            return 1;
+        TIFF *tiff = TIFFOpen(QFile::encodeName(path).constData(), "w");
+        if (!tiff)
+            return 1;
+        TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, 128);
+        TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, 128);
+        TIFFSetField(tiff, TIFFTAG_SAMPLESPERPIXEL, 1);
+        TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, 32);
+        TIFFSetField(tiff, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
+        TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+        TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+        TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, 1);
+        bool wrote = true;
+        for (int row = 0; row < 128; ++row)
+        {
+            float samples[128];
+            for (int col = 0; col < 128; ++col)
+                samples[col] = 100.0f + row * 2.0f + col * 0.5f;
+            wrote = wrote && TIFFWriteScanline(tiff, samples, row, 0) >= 0;
+        }
+        TIFFClose(tiff);
+        if (!wrote)
+            return 1;
+        QNetworkAccessManager client;
+        const QUrl native_url(QStringLiteral(
+            "http://127.0.0.1:%1/terrain/v1/native/grid?dataset=copernicus-glo30&"
+            "west=8.249&south=50.749&east=8.251&north=50.751")
+            .arg(TerrainSingleFlightTestAccess::port(server)));
+        QNetworkReply *reply = client.get(QNetworkRequest(native_url));
+        QElapsedTimer timeout;
+        timeout.start();
+        while (!reply->isFinished() && timeout.elapsed() < 5000)
+        {
+            app.processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(1);
+        }
+        const QByteArray body = reply->readAll();
+        const quint32 header_size = body.size() >= 4 ? qFromLittleEndian<quint32>(body.constData()) : 0;
+        if (!reply->isFinished() ||
+            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200 ||
+            !reply->header(QNetworkRequest::ContentTypeHeader).toString().startsWith(
+                QStringLiteral("application/vnd.aowis.native-dem-v1")) ||
+            header_size == 0 || header_size > 4096 ||
+            body.size() != qsizetype(header_size) + 8)
+        {
+            std::cerr << "Native grid HTTP framing failed\n";
+            return 1;
+        }
+        const QJsonObject metadata = QJsonDocument::fromJson(body.mid(4, header_size)).object();
+        const quint32 bits = qFromLittleEndian<quint32>(body.constData() + 4 + header_size);
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(value));
+        if (metadata.value(QStringLiteral("columns")).toInt() != 1 ||
+            metadata.value(QStringLiteral("rows")).toInt() != 1 ||
+            metadata.value(QStringLiteral("first_longitude_deg")).toDouble() != 8.25 ||
+            metadata.value(QStringLiteral("first_latitude_deg")).toDouble() != 50.75 ||
+            metadata.value(QStringLiteral("step_lon_deg")).toDouble() != 1.0 / 128.0 ||
+            metadata.value(QStringLiteral("step_lat_deg")).toDouble() != 1.0 / 128.0 ||
+            metadata.value(QStringLiteral("vertical_datum")).toString() != QStringLiteral("egm2008") ||
+            value != 180.0f || !QFile::remove(path))
+        {
+            std::cerr << "Native grid HTTP metadata or sample value incorrect\n";
+            return 1;
+        }
+        reply->deleteLater();
     }
 
     if (TerrainSingleFlightTestAccess::remoteWorkerLimit(server) != 1)

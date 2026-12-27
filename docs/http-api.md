@@ -33,6 +33,7 @@ Except where noted, successful GETs use HTTP `200`. `OPTIONS` is supported for t
 | GET | `/terrain/v2/<dataset>/<z>/<x>/<y>.aowterrain` | Canonical normalized heightfield bytes |
 | GET | `/terrain/v1/elevation?latitude=…&longitude=…` | JSON point elevation |
 | GET | `/terrain/v1/analysis/grid?dataset=…&west=…&south=…&east=…&north=…&columns=…&rows=…` | `application/vnd.aowis.dem-f32le` |
+| GET | `/terrain/v1/native/grid?dataset=…&west=…&south=…&east=…&north=…` | `application/vnd.aowis.native-dem-v1` |
 | DELETE | `/terrain/v1/cache/<dataset>/<z>/<xmin>/<xmax>/<ymin>/<ymax>` | Delete normalized tiles in range |
 | DELETE | `/terrain/v1/source/<dataset>/<z>/<xmin>/<xmax>/<ymin>/<ymax>` | Delete native COG source cells intersecting range |
 
@@ -201,6 +202,53 @@ Missing source cells are downloaded only when terrain remote fetching is enabled
 Successful response: **`application/vnd.aowis.dem-f32le`**, unframed little-endian IEEE-754 float32 samples in row-major **north-to-south** order, exactly `columns × rows × 4` bytes (512 × 512 = 1,048,576 bytes). Missing/NoData source cells become quiet NaNs within an otherwise valid window. A wholly unavailable window returns HTTP `404`.
 
 For larger windows, request adjacent subdivisions with cell centers aligned to the same full-grid geometry. The endpoint does not transform EGM2008 elevations into WGS84 ellipsoid heights. The same operation is available in-process through `Aowis::Map::TerrainData::analysisGrid()`.
+
+## Native aligned DEM windows
+
+The native route uses the source GeoTIFF lattice, not a caller-defined
+resolution or normalized terrain tiles. Request a geographic envelope;
+the server returns the original sample footprints intersecting that envelope.
+Cell centres are aligned independently of the envelope. Each accepted window
+has one uniform native spacing (which can vary by latitude for GLO-30).
+
+```bash
+curl -f -o native.dem \
+  'http://127.0.0.1:8122/terrain/v1/native/grid?dataset=copernicus-glo30&west=8.10&south=50.10&east=8.11&north=50.11'
+```
+
+The bounds and optional dataset argument have the same meaning and limits as
+the analysis-grid endpoint. Do not send columns or rows: native sizes are
+chosen by the provider. Each response is limited to 512 samples per axis and
+the existing 16-source-cell acquisition limit. Split larger requests into
+adjacent windows; deduplicate overlapping sample footprints by their lattice
+coordinates. Windows crossing different native sample spacings are rejected
+with HTTP 400; absent source coverage needed to establish or verify the
+lattice returns 404. NaN samples inside a readable native raster are preserved.
+Antimeridian-spanning windows must be split. Download behavior and admission
+use the existing analysis-grid worker/cache infrastructure.
+
+Successful response: `application/vnd.aowis.native-dem-v1`. Its binary framing:
+
+1. Four-byte unsigned little-endian length **N** of the UTF-8 JSON metadata.
+2. Exactly **N** bytes of compact JSON with fields:
+   `dataset`, `horizontal_crs` (EPSG:4326), `vertical_datum` (egm2008 for
+   GLO-30), `first_longitude_deg`, `first_latitude_deg`,
+   `step_lon_deg`, `step_lat_deg`, `columns`, `rows`, `nodata` (NaN).
+3. Exactly `columns * rows * 4` bytes of little-endian IEEE-754 float32
+   elevations, row-major north-to-south, in metres in the reported datum.
+
+The first coordinate is the **sample centre**, not the outer cell corner.
+For column c and row r the geographic sample position is
+`(first_longitude_deg + c * step_lon_deg, first_latitude_deg - r * step_lat_deg)`.
+Both steps are positive. Solver cell edges are half a spacing outside their
+centres; terrain mesh vertices may be placed directly at the sample centres.
+No interpolation, averaging, renderer quantization or vertical datum
+conversion is applied. The existing analysis-grid and normalized tile routes
+remain unchanged.
+
+In-process callers use `TerrainData::analysisGrid()` with
+`TerrainAnalysisGridRequest::native_aligned = true` and maximum output
+dimensions (1..512). The returned `native_geometry` is authoritative.
 
 ## Cache deletion and upstream cancellation
 

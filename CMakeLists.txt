@@ -526,7 +526,7 @@ if(AOWIS_SERVER_MAP_BUILD_SERVER)
         target_include_directories(aowis-server-map-terrain-singleflight-http-test
             PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/server")
         target_link_libraries(aowis-server-map-terrain-singleflight-http-test
-            PRIVATE AOWIS::Map Qt6::HttpServer Qt6::Concurrent)
+            PRIVATE AOWIS::Map Qt6::HttpServer Qt6::Concurrent TIFF::TIFF)
         target_compile_features(aowis-server-map-terrain-singleflight-http-test
             PRIVATE cxx_std_20)
         add_test(NAME aowis-server-map-terrain-singleflight-http
