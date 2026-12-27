@@ -1167,25 +1167,28 @@ private:
     bool copyRun(const QByteArray &decoded, qsizetype byte_offset, int count,
                  std::vector<float> *run, QString *error_message) const
     {
-        const qsizetype bytes = qsizetype(count) * qsizetype(sizeof(float));
-        if (count <= 0 || byte_offset < 0 || byte_offset + bytes > decoded.size())
+        // Validate the range without overflowing either the byte count or
+        // the end offset, including on platforms with 32-bit qsizetype.
+        if (count <= 0 || byte_offset < 0 || byte_offset > decoded.size() ||
+            qsizetype(count) > (decoded.size() - byte_offset) / qsizetype(sizeof(float)))
         {
             if (error_message != nullptr)
                 *error_message = QStringLiteral("Copernicus GeoTIFF decoded block is shorter than expected: %1")
                                      .arg(this->path);
             return false;
         }
+        const qsizetype bytes = qsizetype(count) * qsizetype(sizeof(float));
         run->resize(std::size_t(count));
         // memcpy: QByteArray storage carries no float alignment guarantee.
-        // GCC's -Wstringop-overread (Release, after inlining into fetchTile())
-        // considers `decoded` being the shared empty QByteArray, whose
-        // constData() is the 1-byte QByteArray::_empty. That path cannot
-        // reach this line: the bounds check above rejects any read past
-        // decoded.size(), which is 0 for an empty array. Known false positive
-        // with QByteArray::constData(); suppressed for this call only.
+        // GCC may diagnose the shared empty QByteArray::_empty (one byte)
+        // after inlining into visitWindow()/fetchTile(), as either
+        // -Wstringop-overread or -Warray-bounds. The range check above proves
+        // that at least one complete float is present, so the empty-array
+        // path cannot reach this call. Suppress only these diagnostics here.
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstringop-overread"
+#pragma GCC diagnostic ignored "-Warray-bounds"
 #endif
         std::memcpy(run->data(), decoded.constData() + byte_offset, std::size_t(bytes));
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
