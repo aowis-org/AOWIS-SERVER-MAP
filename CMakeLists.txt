@@ -76,6 +76,10 @@ add_library(aowis-server-map-core STATIC
     src/lib/maptiles.cpp
     src/lib/cache_storage.cpp
     include/aowis/map/cache_storage.h
+    src/lib/cache_location.cpp
+    include/aowis/map/cache_location.h
+    src/lib/cache_move.cpp
+    include/aowis/map/cache_move.h
     src/lib/cascade_upstream_health.cpp
     include/aowis/map/cascade_upstream_health.h
     src/lib/download_coverage.cpp
@@ -161,6 +165,10 @@ if(BUILD_TESTING)
         tests/test_cache_storage.cpp)
     target_link_libraries(aowis-server-map-cache-storage-test PRIVATE AOWIS::Map ${AOWIS_MAP_SQLITE_TARGET})
     add_test(NAME aowis-server-map-cache-storage COMMAND aowis-server-map-cache-storage-test)
+    add_executable(aowis-server-map-cache-location-test
+        tests/test_cache_location.cpp)
+    target_link_libraries(aowis-server-map-cache-location-test PRIVATE AOWIS::Map)
+    add_test(NAME aowis-server-map-cache-location COMMAND aowis-server-map-cache-location-test)
     # Optional benchmark is available in test builds, not release packages.
     add_executable(aowis-server-map-transfer-benchmark
         tools/benchmark_cascade_transfer.cpp)
@@ -548,6 +556,7 @@ if(BUILD_TESTING)
     set(AOWIS_SERVER_MAP_TEST_TARGETS
         aowis-server-map-transfer-benchmark
         aowis-server-map-cache-storage-test
+        aowis-server-map-cache-location-test
         aowis-server-map-settings-repository-test
         aowis-server-map-legacy-standalone-migration-test
         aowis-server-map-provider-limits-test

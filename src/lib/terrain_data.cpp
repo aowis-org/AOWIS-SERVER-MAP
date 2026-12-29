@@ -337,15 +337,15 @@ TerrainData::TerrainData(const Config &config, QObject *parent)
       cascade_config(config.cascade)
 {
     this->cascade_instance_id = QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
-    this->storage_paths.root = resolveCacheDirectory(config);
-    this->storage_paths.normalized = QDir(this->storage_paths.root).filePath(QStringLiteral("normalized"));
-    this->storage_paths.providers = QDir(this->storage_paths.root).filePath(QStringLiteral("providers"));
-    this->storage_paths.offline_packages = config.permanent_data_directory.isEmpty()
-        ? QDir(this->storage_paths.root).filePath(QStringLiteral("offline-packages"))
-        : QDir(config.permanent_data_directory).filePath(QStringLiteral("terrain"));
-    if (!this->storage_paths.root.isEmpty())
-        this->cache_access_index = std::make_unique<CacheAccessIndex>(std::filesystem::path(
-            QDir(this->storage_paths.normalized).absolutePath().toStdU16String()));
+    this->cache_location = config.cache_location;
+    if (!this->cache_location)
+    {
+        this->cache_location = std::make_shared<CacheLocation>(CacheLocationKind::Terrain);
+        const QString directory = resolveCacheDirectory(config);
+        if (!directory.isEmpty())
+            this->cache_location->open(std::filesystem::path(
+                QDir(directory).absolutePath().toStdU16String()));
+    }
     if (config.copernicus_enabled)
         this->providers.push_back(std::make_unique<CopernicusTerrainProvider>(
             config.connect_timeout_seconds, config.inactivity_timeout_seconds,
@@ -354,60 +354,66 @@ TerrainData::TerrainData(const Config &config, QObject *parent)
 
 TerrainData::~TerrainData() = default;
 
+TerrainData::Storage TerrainData::storage(const CacheFolderUse &folder) const
+{
+    Storage result;
+    if (!folder) return result;
+    result.folder = folder;
+    result.paths.root = QString::fromStdU16String(folder->root.generic_u16string());
+    const QDir root(result.paths.root);
+    result.paths.normalized = root.filePath(QStringLiteral("normalized"));
+    result.paths.providers = root.filePath(QStringLiteral("providers"));
+    result.paths.offline_packages = this->config.permanent_data_directory.isEmpty()
+        ? root.filePath(QStringLiteral("offline-packages"))
+        : QDir(this->config.permanent_data_directory).filePath(QStringLiteral("terrain"));
+    return result;
+}
+
+QString TerrainData::storageProblem() const
+{
+    const std::string reason = this->cache_location->closedReason();
+    return reason.empty() ? QStringLiteral("The folder for terrain is not available")
+                          : QString::fromStdString(reason);
+}
+
 TerrainCacheStorageStatistics TerrainData::cacheStorageStatistics() const
 {
-    if (this->storage_paths.root.isEmpty()) return {
+    const CacheFolderUse folder = this->cache_location->read();
+    if (!folder) return {
         scanCacheStorage({}, CacheStorageKind::NormalizedTerrain),
         scanCacheStorage({}, CacheStorageKind::TerrainSources)};
     return {
-        scanCacheStorage(std::filesystem::path(QDir(this->storage_paths.normalized)
-            .absolutePath().toStdU16String()), CacheStorageKind::NormalizedTerrain),
-        scanCacheStorage(std::filesystem::path(QDir(this->storage_paths.providers)
-            .absolutePath().toStdU16String()), CacheStorageKind::TerrainSources)};
+        scanCacheStorage(folder->tiles, CacheStorageKind::NormalizedTerrain),
+        scanCacheStorage(folder->root / "providers", CacheStorageKind::TerrainSources)};
 }
 
 bool TerrainData::flushCacheAccessIndex()
 {
-    return !this->cache_access_index || this->cache_access_index->flush();
+    const CacheFolderUse folder = this->cache_location->read();
+    return !folder || folder->index.flush();
 }
 
-std::string TerrainData::cacheStorageKey(const QString &path) const
+std::string TerrainData::cacheStorageKey(const Storage &storage, const QString &path)
 {
-    const QDir root(QDir(this->storage_paths.normalized).absolutePath());
+    const QDir root(QDir(storage.paths.normalized).absolutePath());
     const QString key = root.relativeFilePath(QFileInfo(path).absoluteFilePath());
     return key.toUtf8().toStdString();
 }
 
-CacheAccessIndex::PayloadLease TerrainData::leaseCachePayload(const QString &path) const
-{
-    return this->cache_access_index ? this->cache_access_index->leasePayload(cacheStorageKey(path))
-                                    : CacheAccessIndex::PayloadLease();
-}
-
-void TerrainData::recordCacheUse(const QString &path) const
-{
-    if (this->cache_access_index) this->cache_access_index->recordAccess(cacheStorageKey(path));
-}
-
-void TerrainData::recordCachePublished(const QString &path, std::uint64_t bytes) const
-{
-    if (this->cache_access_index)
-        this->cache_access_index->recordPublished(cacheStorageKey(path), bytes);
-}
-
 bool TerrainData::setCacheStoragePolicy(const CacheStoragePolicy &policy)
 {
-    if (!this->cache_access_index) return policy.maximum_bytes == 0;
-    if (policy.maximum_bytes && cacheStorageRootsOverlap(
-        std::filesystem::path(QDir(this->storage_paths.normalized).absolutePath().toStdU16String()),
-        std::filesystem::path(QDir(this->storage_paths.offline_packages).absolutePath().toStdU16String())))
+    const Storage storage = this->storage(this->cache_location->read());
+    if (!storage) return policy.maximum_bytes == 0;
+    if (policy.maximum_bytes && cacheStorageRootsOverlap(storage.folder->tiles,
+        std::filesystem::path(QDir(storage.paths.offline_packages).absolutePath().toStdU16String())))
         return false;
-    return this->cache_access_index->setStoragePolicy(CacheStorageKind::NormalizedTerrain, policy);
+    return this->cache_location->setStoragePolicy(policy);
 }
 
 CacheCleanupResult TerrainData::lastCacheCleanup() const
 {
-    return this->cache_access_index ? this->cache_access_index->lastCleanup() : CacheCleanupResult();
+    const CacheFolderUse folder = this->cache_location->read();
+    return folder ? folder->index.lastCleanup() : CacheCleanupResult();
 }
 
 std::string TerrainData::cacheProtectionNamespace(const QString &dataset) const
@@ -418,19 +424,20 @@ std::string TerrainData::cacheProtectionNamespace(const QString &dataset) const
 
 bool TerrainData::replaceCacheProtectionGroup(const CacheProtectionGroup &group)
 {
-    return this->cache_access_index && this->cache_access_index->replaceProtectionGroup(
-        CacheStorageKind::NormalizedTerrain, group);
+    const CacheFolderUse folder = this->cache_location->write();
+    return folder && folder->index.replaceProtectionGroup(CacheStorageKind::NormalizedTerrain, group);
 }
 
 bool TerrainData::removeCacheProtectionGroup(const std::string &id)
 {
-    return this->cache_access_index && this->cache_access_index->removeProtectionGroup(id);
+    const CacheFolderUse folder = this->cache_location->write();
+    return folder && folder->index.removeProtectionGroup(id);
 }
 
 std::optional<std::vector<CacheProtectionGroup>> TerrainData::cacheProtectionGroups() const
 {
-    return this->cache_access_index ? this->cache_access_index->protectionGroups(CacheStorageKind::NormalizedTerrain)
-                                    : std::nullopt;
+    const CacheFolderUse folder = this->cache_location->read();
+    return folder ? folder->index.protectionGroups(CacheStorageKind::NormalizedTerrain) : std::nullopt;
 }
 
 void TerrainData::setCascadeInstanceId(const QByteArray &instance_id)
@@ -500,26 +507,34 @@ bool TerrainData::initialize(QString *error_message)
         return true;
     }
 
-    if (this->storage_paths.root.trimmed().isEmpty())
+    // The application knows whether its folder is there, and says so.
+    if (this->config.cache_location)
+    {
+        this->initialized = true;
+        return true;
+    }
+
+    const StoragePaths paths = storagePaths();
+    if (paths.root.trimmed().isEmpty())
     {
         if (error_message != nullptr)
             *error_message = QStringLiteral("Terrain cache directory resolved to an empty path");
         return false;
     }
 
-    if (!ensureStorageDirectory(this->storage_paths.root, QStringLiteral("terrain cache"), error_message))
+    if (!ensureStorageDirectory(paths.root, QStringLiteral("terrain cache"), error_message))
         return false;
-    if (!ensureStorageDirectory(this->storage_paths.normalized,
+    if (!ensureStorageDirectory(paths.normalized,
                                 QStringLiteral("normalized terrain store"), error_message))
     {
         return false;
     }
-    if (!ensureStorageDirectory(this->storage_paths.providers,
+    if (!ensureStorageDirectory(paths.providers,
                                 QStringLiteral("terrain provider cache"), error_message))
     {
         return false;
     }
-    if (!ensureStorageDirectory(this->storage_paths.offline_packages,
+    if (!ensureStorageDirectory(paths.offline_packages,
                                 QStringLiteral("offline terrain package store"), error_message))
     {
         return false;
@@ -546,17 +561,23 @@ bool TerrainData::isRemoteFetchEnabled() const
 
 TerrainData::StoragePaths TerrainData::storagePaths() const
 {
-    return this->storage_paths;
+    return storage(this->cache_location->read()).paths;
 }
 
 QString TerrainData::normalizedTilePath(const QString &dataset,
                                         const TerrainTileAddress &address) const
 {
+    return normalizedTilePath(storage(this->cache_location->read()), dataset, address);
+}
+
+QString TerrainData::normalizedTilePath(const Storage &storage, const QString &dataset,
+                                        const TerrainTileAddress &address)
+{
     const QString relative_path = normalizedTerrainTileRelativePath(dataset, address);
-    if (relative_path.isEmpty())
+    if (!storage || relative_path.isEmpty())
         return QString();
 
-    return QDir(this->storage_paths.normalized).filePath(relative_path);
+    return QDir(storage.paths.normalized).filePath(relative_path);
 }
 
 QVector<TerrainDatasetInfo> TerrainData::datasets() const
@@ -566,7 +587,7 @@ QVector<TerrainDatasetInfo> TerrainData::datasets() const
         result.append(provider->datasets());
     // Advertise coarse levels only when the complete local overview exists.
     // Cascading peers may install the same pack without contacting a provider.
-    if (GlobalTerrainOverview::available(this->storage_paths.offline_packages))
+    if (GlobalTerrainOverview::available(storagePaths().offline_packages))
         for (TerrainDatasetInfo &info : result)
             if (info.dataset == GlobalTerrainOverview::Dataset)
             {
@@ -639,6 +660,13 @@ TerrainCacheDeletionResult TerrainData::deleteNormalizedTiles(
         return rejected.value();
 
     TerrainCacheDeletionResult result;
+    const Storage storage = this->storage(this->cache_location->write());
+    if (!storage)
+    {
+        result.status = TerrainCacheDeletionStatus::Failed;
+        result.error_message = storageProblem();
+        return result;
+    }
     const qint64 tile_count = qint64(1) << zoom;
     const qint64 bounded_y_min = std::max<qint64>(0, tile_y_min);
     const qint64 bounded_y_max = std::min<qint64>(tile_count - 1, tile_y_max);
@@ -649,7 +677,7 @@ TerrainCacheDeletionResult TerrainData::deleteNormalizedTiles(
     // once, normalizedTerrainTileRelativePath()): <zoom>/<x>/<y>.aowterrain.
     TerrainTileAddress origin_address;
     origin_address.zoom = zoom;
-    const QString origin_path = normalizedTilePath(dataset, origin_address);
+    const QString origin_path = normalizedTilePath(storage, dataset, origin_address);
     if (origin_path.isEmpty())
     {
         result.status = TerrainCacheDeletionStatus::InvalidRange;
@@ -689,7 +717,8 @@ TerrainCacheDeletionResult TerrainData::deleteNormalizedTiles(
             // while the file is missing or corrupt and replaces it atomically
             // (QSaveFile): removing it underneath is safe either way.
             const QString tile_path = x_directory.filePath(tile_file_name);
-            const CacheAccessIndex::PayloadLease lease = leaseCachePayload(tile_path);
+            const CacheAccessIndex::PayloadLease lease = storage.folder->index.leasePayload(
+            cacheStorageKey(storage, tile_path));
             if (QFile::remove(tile_path))
             {
                 ++result.deleted_count;
@@ -722,6 +751,13 @@ TerrainCacheDeletionResult TerrainData::deleteSourceData(
         return rejected.value();
 
     TerrainCacheDeletionResult result;
+    const Storage storage = this->storage(this->cache_location->write());
+    if (!storage)
+    {
+        result.status = TerrainCacheDeletionStatus::Failed;
+        result.error_message = storageProblem();
+        return result;
+    }
     const qint64 tile_count = qint64(1) << zoom;
     const qint64 bounded_y_min = std::max<qint64>(0, tile_y_min);
     const qint64 bounded_y_max = std::min<qint64>(tile_count - 1, tile_y_max);
@@ -754,7 +790,7 @@ TerrainCacheDeletionResult TerrainData::deleteSourceData(
 
         dataset_supported = true;
         const TerrainSourceDeletionResult provider_result =
-            provider->deleteSourceData(dataset, box, this->storage_paths.providers);
+            provider->deleteSourceData(dataset, box, storage.paths.providers);
         result.deleted_count += provider_result.deleted_count;
         if (!provider_result.ok)
         {
@@ -790,12 +826,20 @@ TerrainAnalysisGridResult TerrainData::analysisGrid(
         result.error_message = QStringLiteral("Invalid terrain dataset identifier");
         return result;
     }
+    const bool may_download = this->config.remote_fetch_enabled && allow_remote_fetch &&
+        cascade.allow_direct_fetch;
+    const Storage storage = this->storage(may_download ? this->cache_location->write()
+                                                       : this->cache_location->read());
+    if (!storage)
+    {
+        result.status = TerrainProviderFetchStatus::SourceReadError;
+        result.error_message = storageProblem();
+        return result;
+    }
     for (const std::unique_ptr<TerrainProvider> &provider : this->providers)
     {
         if (provider->supportsDataset(request.dataset))
-            return provider->fetchAnalysisGrid(request, this->storage_paths.providers,
-                                              this->config.remote_fetch_enabled && allow_remote_fetch &&
-                                              cascade.allow_direct_fetch);
+            return provider->fetchAnalysisGrid(request, storage.paths.providers, may_download);
     }
     result.status = TerrainProviderFetchStatus::UnsupportedDataset;
     result.error_message = QStringLiteral("Unrecognized terrain dataset");
@@ -838,10 +882,17 @@ TerrainProviderFetchResult TerrainData::acquireGridSources(
     if (!this->initialized || !this->config.remote_fetch_enabled ||
         !permitsGridAcquisition(request))
         return result;
+    const Storage storage = this->storage(this->cache_location->write());
+    if (!storage || !storage.folder->present())
+    {
+        result.status = TerrainProviderFetchStatus::SourceReadError;
+        result.error_message = storageProblem();
+        return result;
+    }
     for (const std::unique_ptr<TerrainProvider> &provider : this->providers)
     {
         if (provider->supportsDataset(request.dataset))
-            return provider->acquireGridSources(request, this->storage_paths.providers,
+            return provider->acquireGridSources(request, storage.paths.providers,
                                                 cascade.allow_direct_fetch,
                                                 cancel_requested);
     }
@@ -861,7 +912,7 @@ TerrainProviderFetchResult TerrainData::acquireGridSources(
 // release without cache-first support simply answers when it has the tile,
 // as before; the per-request timeout below is an inactivity limit for both.
 TerrainProviderFetchResult TerrainData::fetchNormalizedFromUpstreams(
-    const QString &dataset, const TerrainTileAddress &address,
+    const Storage &storage, const QString &dataset, const TerrainTileAddress &address,
     const std::shared_ptr<std::atomic_bool> &cancel_requested,
     const QByteArray &cascade_trace, bool *upstream_busy,
     TerrainCascadePoll *poll) const
@@ -1130,9 +1181,9 @@ TerrainProviderFetchResult TerrainData::fetchNormalizedFromUpstreams(
                 result.error_message = QStringLiteral("Terrain cascade canceled");
                 return result;
             }
-            const QString file_path = normalizedTilePath(dataset, address);
+            const QString file_path = normalizedTilePath(storage, dataset, address);
             QString directory_error;
-            if (!ensureNormalizedTileDirectory(QFileInfo(file_path).absolutePath(),
+            if (!ensureNormalizedTileDirectory(storage, QFileInfo(file_path).absolutePath(),
                                                &directory_error))
             {
                 result.status = TerrainProviderFetchStatus::SourceReadError;
@@ -1162,7 +1213,7 @@ TerrainProviderFetchResult TerrainData::fetchNormalizedFromUpstreams(
                 file.cancelWriting();
                 return result;
             }
-            recordCachePublished(file_path, std::uint64_t(bytes.size()));
+            storage.folder->index.recordPublished(cacheStorageKey(storage, file_path), std::uint64_t(bytes.size()));
             result.status = TerrainProviderFetchStatus::Ready;
             result.origin = TerrainDataOrigin::Cache;
             result.error_message.clear();
@@ -1190,25 +1241,33 @@ TerrainProviderFetchResult TerrainData::acquireTileSources(
         result.status = TerrainProviderFetchStatus::UnsupportedAddress;
         return result;
     }
+    const Storage storage = this->storage(this->cache_location->write());
+    if (!storage || !storage.folder->present())
+    {
+        result.status = TerrainProviderFetchStatus::SourceReadError;
+        result.error_message = storageProblem();
+        return result;
+    }
     if (this->config.copernicus_enabled && GlobalTerrainOverview::supports(dataset, address)
-        && (GlobalTerrainOverview::available(this->storage_paths.offline_packages)
+        && (GlobalTerrainOverview::available(storage.paths.offline_packages)
             || cascade.upstreams.isEmpty()))
         return result;
-    const CacheAccessIndex::PayloadLease lease = leaseCachePayload(normalizedTilePath(dataset, address));
+    const CacheAccessIndex::PayloadLease lease = storage.folder->index.leasePayload(
+            cacheStorageKey(storage, normalizedTilePath(storage, dataset, address)));
     // A normalized cache hit requires no provider-native acquisition.
-    if (readNormalizedTile(dataset, address).status == TerrainTileLookupStatus::Ready)
+    if (readNormalizedTile(storage, dataset, address).status == TerrainTileLookupStatus::Ready)
         return result;
     for (const std::unique_ptr<TerrainProvider> &provider : this->providers)
     {
         if (provider->supportsDataset(dataset) && provider->supportsAddress(dataset, address) &&
-            provider->tileSourcesAvailableLocally(dataset, address, this->storage_paths.providers))
+            provider->tileSourcesAvailableLocally(dataset, address, storage.paths.providers))
             return result;
     }
     if (!cascade.upstreams.isEmpty())
     {
         bool upstream_busy = false;
         const TerrainProviderFetchResult upstream_result = fetchNormalizedFromUpstreams(
-            dataset, address, cancel_requested, cascade_trace, &upstream_busy, poll);
+            storage, dataset, address, cancel_requested, cascade_trace, &upstream_busy, poll);
         // Still polling: the caller asks again later with the same state.
         if (poll != nullptr && poll->pending)
             return upstream_result;
@@ -1224,7 +1283,7 @@ TerrainProviderFetchResult TerrainData::acquireTileSources(
     {
         if (provider->supportsDataset(dataset) && provider->supportsAddress(dataset, address))
             return provider->acquireTileSources(dataset, address,
-                                                this->storage_paths.providers,
+                                                storage.paths.providers,
                                                 cascade.allow_direct_fetch,
                                                 cancel_requested);
     }
@@ -1237,8 +1296,11 @@ bool TerrainData::tileNeedsRemoteAcquisition(const QString &dataset,
     const MapCascadeConfig cascade = cascadeConfig();
     if (!isRemoteFetchEnabled())
         return false;
+    const Storage storage = this->storage(this->cache_location->read());
+    if (!storage)
+        return false;
     if (this->config.copernicus_enabled && GlobalTerrainOverview::supports(dataset, address)
-        && (GlobalTerrainOverview::available(this->storage_paths.offline_packages)
+        && (GlobalTerrainOverview::available(storage.paths.offline_packages)
             || cascade.upstreams.isEmpty()))
         return false;
     if (isValidTerrainDatasetId(dataset) && isValidTerrainTileAddress(address))
@@ -1246,20 +1308,20 @@ bool TerrainData::tileNeedsRemoteAcquisition(const QString &dataset,
         if (!this->config.download_coverage.permitsTile(
                 this->config.coverage_profile, address.zoom, address.x, address.y))
             return false;
-        if (QFileInfo::exists(normalizedTilePath(dataset, address)))
+        if (QFileInfo::exists(normalizedTilePath(storage, dataset, address)))
         {
             // In cascade mode validate even an existing file: an invalid
             // normalized tile must be repaired by the remote worker, not
             // handed to the CPU-only response path with no acquisition.
             if (cascade.upstreams.isEmpty() ||
-                readNormalizedTile(dataset, address).status == TerrainTileLookupStatus::Ready)
+                readNormalizedTile(storage, dataset, address).status == TerrainTileLookupStatus::Ready)
                 return false;
         }
     }
     for (const std::unique_ptr<TerrainProvider> &provider : this->providers)
     {
         if (provider->supportsDataset(dataset) && provider->supportsAddress(dataset, address) &&
-            provider->tileSourcesAvailableLocally(dataset, address, this->storage_paths.providers))
+            provider->tileSourcesAvailableLocally(dataset, address, storage.paths.providers))
             return false;
     }
     return true;
@@ -1295,12 +1357,15 @@ bool TerrainData::gridNeedsRemoteAcquisition(const TerrainAnalysisGridRequest &r
 {
     if (!isRemoteFetchEnabled())
         return false;
+    const Storage storage = this->storage(this->cache_location->read());
+    if (!storage)
+        return false;
     if (isValidTerrainDatasetId(request.dataset) && !permitsGridAcquisition(request))
         return false;
     for (const std::unique_ptr<TerrainProvider> &provider : this->providers)
     {
         if (provider->supportsDataset(request.dataset) &&
-            provider->gridSourcesAvailableLocally(request, this->storage_paths.providers))
+            provider->gridSourcesAvailableLocally(request, storage.paths.providers))
             return false;
     }
     return true;
@@ -1337,29 +1402,47 @@ TerrainTileLookupResult TerrainData::terrainTile(const QString &dataset,
         return result;
     }
 
-    if (this->config.copernicus_enabled)
+    // Tiles that are there do not wait while writing is paused.
     {
-        const std::optional<TerrainTileLookupResult> overview = GlobalTerrainOverview::read(
-            this->storage_paths.offline_packages, dataset, address);
-        if (overview.has_value())
-            return overview.value();
+        const Storage storage = this->storage(this->cache_location->read());
+        if (!storage)
+        {
+            result.status = TerrainTileLookupStatus::TileReadError;
+            result.error_message = storageProblem();
+            return result;
+        }
+        if (this->config.copernicus_enabled)
+        {
+            const std::optional<TerrainTileLookupResult> overview = GlobalTerrainOverview::read(
+                storage.paths.offline_packages, dataset, address);
+            if (overview.has_value())
+                return overview.value();
+        }
+        result = readNormalizedTile(storage, dataset, address);
     }
-
-    const CacheAccessIndex::PayloadLease lease = leaseCachePayload(normalizedTilePath(dataset, address));
-    result = readNormalizedTile(dataset, address);
     if (result.status == TerrainTileLookupStatus::Ready ||
         result.status == TerrainTileLookupStatus::TileReadError)
     {
         return result;
     }
 
+    const Storage storage = this->storage(this->cache_location->write());
+    if (!storage)
+    {
+        result.status = TerrainTileLookupStatus::TileReadError;
+        result.error_message = storageProblem();
+        return result;
+    }
+    const CacheAccessIndex::PayloadLease lease = storage.folder->index.leasePayload(
+        cacheStorageKey(storage, normalizedTilePath(storage, dataset, address)));
+
     const bool initial_tile_was_corrupt =
         result.status == TerrainTileLookupStatus::CorruptTile;
     const TerrainTileLookupResult initial_corrupt_result = result;
 
-    const QString normalized_path = normalizedTilePath(dataset, address);
+    const QString normalized_path = normalizedTilePath(storage, dataset, address);
     const QFileInfo normalized_file_info(normalized_path);
-    if (!ensureNormalizedTileDirectory(normalized_file_info.absolutePath(),
+    if (!ensureNormalizedTileDirectory(storage, normalized_file_info.absolutePath(),
                                        &result.error_message))
     {
         result.status = TerrainTileLookupStatus::TileReadError;
@@ -1379,7 +1462,7 @@ TerrainTileLookupResult TerrainData::terrainTile(const QString &dataset,
 
     // Another request/process may have filled or repaired this tile while this request
     // waited for the per-tile lock. Different XYZ tiles remain free to fill concurrently.
-    result = readNormalizedTile(dataset, address);
+    result = readNormalizedTile(storage, dataset, address);
     if (result.status == TerrainTileLookupStatus::Ready ||
         result.status == TerrainTileLookupStatus::TileReadError)
     {
@@ -1391,7 +1474,7 @@ TerrainTileLookupResult TerrainData::terrainTile(const QString &dataset,
     const TerrainTileLookupResult locked_corrupt_result = result;
 
     const TerrainTileLookupResult fetched_result =
-        fetchAndStoreNormalizedTile(dataset, address, allow_remote_fetch);
+        fetchAndStoreNormalizedTile(storage, dataset, address, allow_remote_fetch);
     if (fetched_result.status == TerrainTileLookupStatus::Ready)
         return fetched_result;
 
@@ -1423,11 +1506,12 @@ TerrainTileLookupResult TerrainData::terrainTile(const QString &dataset,
 }
 
 TerrainTileLookupResult TerrainData::readNormalizedTile(
-    const QString &dataset, const TerrainTileAddress &address) const
+    const Storage &storage, const QString &dataset, const TerrainTileAddress &address) const
 {
     TerrainTileLookupResult result;
-    const QString path = normalizedTilePath(dataset, address);
-    const CacheAccessIndex::PayloadLease lease = leaseCachePayload(path);
+    const QString path = normalizedTilePath(storage, dataset, address);
+    const CacheAccessIndex::PayloadLease lease = storage.folder->index.leasePayload(
+            cacheStorageKey(storage, path));
     const QFileInfo file_info(path);
     if (!file_info.exists())
     {
@@ -1492,7 +1576,7 @@ TerrainTileLookupResult TerrainData::readNormalizedTile(
         return result;
     }
 
-    recordCacheUse(path);
+    storage.folder->index.recordAccess(cacheStorageKey(storage, path));
     result.status = TerrainTileLookupStatus::Ready;
     result.data = data;
     result.origin = TerrainDataOrigin::Cache;
@@ -1502,7 +1586,7 @@ TerrainTileLookupResult TerrainData::readNormalizedTile(
 }
 
 TerrainTileLookupResult TerrainData::fetchAndStoreNormalizedTile(
-    const QString &dataset, const TerrainTileAddress &address,
+    const Storage &storage, const QString &dataset, const TerrainTileAddress &address,
     bool allow_remote_fetch) const
 {
     const MapCascadeConfig cascade = cascadeConfig();
@@ -1513,7 +1597,7 @@ TerrainTileLookupResult TerrainData::fetchAndStoreNormalizedTile(
     for (const std::unique_ptr<TerrainProvider> &provider : this->providers)
     {
         if (provider->supportsDataset(dataset) && provider->supportsAddress(dataset, address) &&
-            provider->tileSourcesAvailableLocally(dataset, address, this->storage_paths.providers))
+            provider->tileSourcesAvailableLocally(dataset, address, storage.paths.providers))
         {
             native_sources_cached = true;
             break;
@@ -1526,9 +1610,9 @@ TerrainTileLookupResult TerrainData::fetchAndStoreNormalizedTile(
     {
         bool upstream_busy = false;
         const TerrainProviderFetchResult acquired = fetchNormalizedFromUpstreams(
-            dataset, address, {}, {}, &upstream_busy);
+            storage, dataset, address, {}, {}, &upstream_busy);
         if (acquired.status == TerrainProviderFetchStatus::Ready)
-            return readNormalizedTile(dataset, address);
+            return readNormalizedTile(storage, dataset, address);
         // A busy upstream: retry later rather than download the source directly.
         if (!cascade.allow_direct_fetch || upstream_busy)
         {
@@ -1549,7 +1633,7 @@ TerrainTileLookupResult TerrainData::fetchAndStoreNormalizedTile(
 
         address_supported = true;
         const TerrainProviderFetchResult provider_result =
-            provider->fetchTile(dataset, address, this->storage_paths.providers,
+            provider->fetchTile(dataset, address, storage.paths.providers,
                                 allow_remote_fetch && this->config.remote_fetch_enabled &&
                                 cascade.allow_direct_fetch &&
                                 this->config.download_coverage.permitsTile(
@@ -1592,9 +1676,9 @@ TerrainTileLookupResult TerrainData::fetchAndStoreNormalizedTile(
             return result;
         }
 
-        const QString path = normalizedTilePath(dataset, address);
+        const QString path = normalizedTilePath(storage, dataset, address);
         const QFileInfo file_info(path);
-        if (!ensureNormalizedTileDirectory(file_info.absolutePath(),
+        if (!ensureNormalizedTileDirectory(storage, file_info.absolutePath(),
                                            &result.error_message))
         {
             result.status = TerrainTileLookupStatus::TileReadError;
@@ -1634,7 +1718,7 @@ TerrainTileLookupResult TerrainData::fetchAndStoreNormalizedTile(
             return result;
         }
 
-        recordCachePublished(path, std::uint64_t(encoded.size()));
+        storage.folder->index.recordPublished(cacheStorageKey(storage, path), std::uint64_t(encoded.size()));
         result.status = TerrainTileLookupStatus::Ready;
         result.data = encoded;
         result.origin = provider_result.origin;
@@ -1882,9 +1966,15 @@ QString TerrainData::resolveCacheDirectory(const Config &config)
     return QDir::cleanPath(QDir(base_directory).filePath(QStringLiteral("terrain")));
 }
 
-bool TerrainData::ensureNormalizedTileDirectory(const QString &path,
+bool TerrainData::ensureNormalizedTileDirectory(const Storage &storage, const QString &path,
                                                 QString *error_message) const
 {
+    if (!storage.folder->present())
+    {
+        if (error_message != nullptr)
+            *error_message = storageProblem();
+        return false;
+    }
     QMutexLocker locker(&this->normalized_directory_mutex);
 
     const QFileInfo existing_info(path);

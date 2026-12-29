@@ -134,12 +134,12 @@ class CacheRootOwnership
 {
 public:
     // Caller serializes access with PayloadGate::mutex.
-    bool ensure(const std::filesystem::path &root)
+    bool ensure(const std::filesystem::path &root, bool root_must_exist)
     {
         if (this->held) return true;
         if (root.empty()) return false;
         std::error_code error;
-        std::filesystem::create_directories(root, error);
+        if (!root_must_exist) std::filesystem::create_directories(root, error);
         if (error || !std::filesystem::is_directory(std::filesystem::symlink_status(root, error)) || error)
             return false;
         this->held = this->owners.openFile(root / ".aowis-cache-owners-v1.lock") &&
@@ -179,11 +179,12 @@ struct PayloadUse
 {
     std::shared_ptr<PayloadGate> gate;
     std::string key;
-    PayloadUse(const std::shared_ptr<PayloadGate> &gate, const std::string &key, const std::filesystem::path &root)
+    PayloadUse(const std::shared_ptr<PayloadGate> &gate, const std::string &key, const std::filesystem::path &root,
+               bool root_must_exist)
         : gate(gate), key(key)
     {
         std::lock_guard<std::mutex> lock(this->gate->mutex);
-        this->gate->ownership.ensure(root);
+        this->gate->ownership.ensure(root, root_must_exist);
         ++this->gate->active[this->key];
     }
     ~PayloadUse()
@@ -592,14 +593,14 @@ CacheStorageStatistics scanCacheStorage(const std::filesystem::path &root,
 class CacheAccessIndex::Impl
 {
 public:
-    explicit Impl(const std::filesystem::path &root)
-        : root(root), database_path(root / IndexFilename), worker([this]() { run(); })
+    Impl(const std::filesystem::path &root, bool root_must_exist)
+        : root(root), database_path(root / IndexFilename), root_must_exist(root_must_exist), worker([this]() { run(); })
     {
         std::error_code error;
         if (std::filesystem::is_directory(root, error))
         {
             std::lock_guard<std::mutex> lock(this->gate->mutex);
-            this->gate->ownership.ensure(root);
+            this->gate->ownership.ensure(root, true);
         }
     }
     ~Impl()
@@ -713,7 +714,8 @@ public:
     {
         if (this->root.empty()) { message = "Empty cache root"; return false; }
         std::error_code error;
-        std::filesystem::create_directories(this->root, error);
+        if (!this->root_must_exist) std::filesystem::create_directories(this->root, error);
+        else if (!std::filesystem::is_directory(this->root, error)) { message = "Missing cache root"; return false; }
         if (error) { message = error.message(); return false; }
         Database database;
         if (!database.open(this->database_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) ||
@@ -748,7 +750,7 @@ public:
         std::lock_guard<std::mutex> maintenance(this->cleanup_mutex);
         {
             std::lock_guard<std::mutex> gate_lock(this->gate->mutex);
-            if (!this->gate->ownership.ensure(this->root)) return false;
+            if (!this->gate->ownership.ensure(this->root, this->root_must_exist)) return false;
         }
         std::lock_guard<std::mutex> disk_lock(this->disk_mutex);
         Database database;
@@ -792,7 +794,7 @@ public:
         std::lock_guard<std::mutex> maintenance(this->cleanup_mutex);
         {
             std::lock_guard<std::mutex> gate_lock(this->gate->mutex);
-            if (!this->gate->ownership.ensure(this->root)) return std::nullopt;
+            if (!this->gate->ownership.ensure(this->root, this->root_must_exist)) return std::nullopt;
         }
         std::lock_guard<std::mutex> disk_lock(this->disk_mutex);
         Database database;
@@ -829,7 +831,7 @@ public:
         if (policy.maximum_bytes)
         {
             std::lock_guard<std::mutex> gate_lock(this->gate->mutex);
-            if (!this->gate->ownership.ensure(this->root)) return false;
+            if (!this->gate->ownership.ensure(this->root, this->root_must_exist)) return false;
         }
         std::lock_guard<std::mutex> lock(this->mutex);
         this->kind = kind;
@@ -839,6 +841,16 @@ public:
         this->scanned_bytes.reset();
         this->condition.notify_one();
         return true;
+    }
+
+    bool usedElsewhere()
+    {
+        std::lock_guard<std::mutex> maintenance(this->cleanup_mutex);
+        {
+            std::lock_guard<std::mutex> gate_lock(this->gate->mutex);
+            if (!this->gate->ownership.ensure(this->root, this->root_must_exist)) return false;
+        }
+        return !ExclusiveCleanup(this->gate).acquired;
     }
 
     // periodic: the worker's regular pass, which may skip the tree scan while
@@ -1084,6 +1096,7 @@ public:
 
     const std::filesystem::path root;
     const std::filesystem::path database_path;
+    const bool root_must_exist;
     mutable std::mutex mutex;
     mutable std::mutex disk_mutex;
     std::condition_variable condition;
@@ -1106,16 +1119,18 @@ public:
     std::thread worker;
 };
 
-CacheAccessIndex::CacheAccessIndex(const std::filesystem::path &root)
-    : impl(std::make_unique<Impl>(root)) {}
+CacheAccessIndex::CacheAccessIndex(const std::filesystem::path &root, bool root_must_exist)
+    : impl(std::make_unique<Impl>(root, root_must_exist)) {}
 CacheAccessIndex::~CacheAccessIndex() = default;
 CacheAccessIndex::PayloadLease CacheAccessIndex::leasePayload(const std::string &key) const
-{ return validKey(key) ? std::make_shared<PayloadUse>(this->impl->gate, key, this->impl->root) : PayloadLease(); }
+{ return validKey(key) ? std::make_shared<PayloadUse>(this->impl->gate, key, this->impl->root,
+                                                       this->impl->root_must_exist) : PayloadLease(); }
 bool CacheAccessIndex::setStoragePolicy(CacheStorageKind kind, const CacheStoragePolicy &policy)
 { return this->impl->setPolicy(kind, policy); }
 CacheCleanupResult CacheAccessIndex::lastCleanup() const
 { std::lock_guard<std::mutex> lock(this->impl->mutex); return this->impl->last_cleanup; }
 CacheCleanupResult CacheAccessIndex::cleanupNow() { return this->impl->cleanup(false); }
+bool CacheAccessIndex::usedElsewhere() const { return this->impl->usedElsewhere(); }
 bool CacheAccessIndex::replaceProtectionGroup(CacheStorageKind kind, const CacheProtectionGroup &group)
 {
     if (!validGroupId(group.id) || group.ranges.empty() || group.ranges.size() > MaximumProtectionRangesPerGroup ||
@@ -1138,4 +1153,40 @@ std::uint64_t CacheAccessIndex::droppedAccessCount() const
 { std::lock_guard<std::mutex> lock(this->impl->mutex); return this->impl->dropped; }
 std::string CacheAccessIndex::lastError() const
 { std::lock_guard<std::mutex> lock(this->impl->mutex); return this->impl->last_error; }
+
+bool mergeCacheAccessIndex(const std::filesystem::path &from, const std::filesystem::path &to)
+{
+    std::error_code error;
+    if (!std::filesystem::exists(from / IndexFilename, error)) return !error;
+    Database database;
+    if (!openProtectionDatabase(database, to / IndexFilename)) return false;
+    const std::u8string source = (from / IndexFilename).u8string();
+    {
+        Statement attach;
+        if (sqlite3_prepare_v2(database.handle, "ATTACH DATABASE ?1 AS former", -1, &attach.handle, nullptr) != SQLITE_OK ||
+            !bindText(attach.handle, 1, std::string(source.begin(), source.end())) ||
+            sqlite3_step(attach.handle) != SQLITE_DONE) return false;
+    }
+    // Either table can be missing: nothing was used yet, or nothing protected.
+    const auto has_table = [&database](const char *name) -> std::optional<bool>
+    {
+        Statement query;
+        if (sqlite3_prepare_v2(database.handle, "SELECT 1 FROM former.sqlite_master WHERE type='table' AND name=?1", -1,
+                               &query.handle, nullptr) != SQLITE_OK || !bindText(query.handle, 1, name)) return std::nullopt;
+        const int status = sqlite3_step(query.handle);
+        if (status != SQLITE_ROW && status != SQLITE_DONE) return std::nullopt;
+        return status == SQLITE_ROW;
+    };
+    const std::optional<bool> access = has_table("tile_access");
+    const std::optional<bool> protection = has_table("cache_protection");
+    if (!access || !protection || !database.execute("BEGIN IMMEDIATE")) return false;
+    // "WHERE true" tells the parser that ON belongs to the upsert.
+    if (*access && !database.execute("INSERT INTO main.tile_access SELECT tile_key,last_access_ms FROM former.tile_access "
+            "WHERE true ON CONFLICT(tile_key) DO UPDATE SET last_access_ms="
+            "MAX(tile_access.last_access_ms,excluded.last_access_ms)")) return false;
+    if (*protection && !database.execute("INSERT OR IGNORE INTO main.cache_protection("
+            "group_id,source_namespace,zoom,min_x,max_x,min_y,max_y) SELECT "
+            "group_id,source_namespace,zoom,min_x,max_x,min_y,max_y FROM former.cache_protection")) return false;
+    return database.execute("COMMIT");
+}
 } // namespace Aowis::Map

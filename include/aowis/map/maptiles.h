@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <aowis/map/map_provider.h>
+#include <aowis/map/cache_location.h>
 #include <aowis/map/cache_storage.h>
 #include <aowis/map/map_cascade_config.h>
 #include <aowis/map/cascade_upstream_health.h>
@@ -64,6 +65,10 @@ public:
              QObject *parent = nullptr);
     MapTiles(const QString &cache_base_directory, int maximum_active_downloads,
              int maximum_queued_downloads, QObject *parent = nullptr);
+    // The application may change the folder at any time. Without one, tiles
+    // are downloaded and kept in memory only.
+    explicit MapTiles(const std::shared_ptr<Aowis::Map::CacheLocation> &cache_location,
+                      QObject *parent = nullptr);
 
     ~MapTiles() override;
 
@@ -145,6 +150,7 @@ private:
         // per-origin admission is charged to the origin actually contacted.
         QString url;
         QString tile_path; // Without extension; saveMapTile() adds the format's.
+        std::uint64_t folder_id = 0; // The cache folder of tile_path; 0 without one.
         QString canonical_key;
         QString response_key;
         QByteArray source_fingerprint;
@@ -155,6 +161,7 @@ private:
     // One raster cache deletion, captured on the MapTiles thread.
     struct TileDeletionPlan
     {
+        Aowis::Map::CacheFolderUse folder;
         QString cache_path;
         QString provider;
         int zoom = 0;
@@ -172,7 +179,7 @@ private:
         QStringList removed_keys;
     };
 
-    // -1: invalid, 0: nothing to delete, 1: plan ready (state invalidated).
+    // -2: no folder to delete from now, -1: invalid, 0: nothing to delete, 1: plan ready (state invalidated).
     int prepareTileDeletion(const QString &provider, int zoom, int tile_x_min, int tile_x_max,
                             int tile_y_min, int tile_y_max, TileDeletionPlan *plan);
     void evictMemoryTiles(const TileDeletionPlan &plan);
@@ -188,7 +195,11 @@ private:
         LoopRefused
     };
 
-    QString providerCachePath(const QString &provider) const;
+    MapTiles(const std::shared_ptr<Aowis::Map::CacheLocation> &cache_location,
+             int maximum_active_downloads, int maximum_queued_downloads, QObject *parent);
+    // The current cache folder or null. Forgets what belongs to a former one.
+    Aowis::Map::CacheFolderUse cacheFolder() const;
+    QString providerCachePath(const Aowis::Map::CacheFolder &folder, const QString &provider) const;
     QString providerUrl(const QString &provider, int z, int x, int y) const;
     QString canonicalTileKey(const QString &provider, int zoom, int x, int y) const;
 
@@ -208,13 +219,14 @@ private:
     static bool saveMapTile(const QByteArray &data, const QString &tile_base_path);
 
     QString domainRandomizer(const QString &url) const;
-    std::string cacheStorageKey(const QString &tile_base_path) const;
-    void recordCacheUse(const QString &tile_base_path) const;
+    static std::string cacheStorageKey(const Aowis::Map::CacheFolder &folder, const QString &tile_base_path);
+    static void recordCacheUse(const Aowis::Map::CacheFolder &folder, const QString &tile_base_path);
     void recordMemoryCacheUse(const QString &provider, int z, int x, int y,
                               const QString &canonical_key) const;
 
-    QString fscache_base;
-    mutable Aowis::Map::CacheAccessIndex cache_access_index;
+    std::shared_ptr<Aowis::Map::CacheLocation> cache_location;
+    // The last folder that was seen; provider_cache_paths belong to it.
+    mutable std::uint64_t cache_folder_id = 0;
     QString permanent_data_directory;
     bool remote_fetch_enabled = true;
     Aowis::Map::MapCascadeConfig cascade_config;
@@ -241,13 +253,13 @@ private:
     // One worker: deletions run in request order.
     QThreadPool cache_delete_pool;
     QHash<QString, QStringList> cache_reads_pending;
-    quint64 cache_generation = 0;
+    mutable quint64 cache_generation = 0;
     qint64 pending_cache_read_bytes = 0;
     int pending_cache_writes = 0;
     qint64 pending_cache_write_bytes = 0;
     QSet<QString> cache_writes_pending_keys;
     QHash<QString, QSharedPointer<CacheWriteState>> cache_write_states;
-    QCache<QString, QByteArray> tile_memory_cache;
+    mutable QCache<QString, QByteArray> tile_memory_cache;
     int maximum_active_downloads;
     int maximum_queued_downloads;
 
@@ -256,7 +268,7 @@ private:
     QHash<QString, TileHttpClient *> downloads_active_clients;
     QHash<QString, int> downloads_active_per_origin;
     QSet<QString> downloads_invalidated;
-    QSet<QString> permanent_cached_keys;
+    mutable QSet<QString> permanent_cached_keys;
     QQueue<QueuedDownload> downloads_queued;
     QSet<QString> downloads_queued_keys;
     QHash<QString, QStringList> downloads_joined_response_keys;

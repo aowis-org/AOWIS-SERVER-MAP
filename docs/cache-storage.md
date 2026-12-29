@@ -254,3 +254,40 @@ source eviction needs independent coordination with readers, partial downloads
 and shared source dependencies. GUI and Mobile can then use these common APIs.
 Offline download scheduling, progress and completeness verification are later
 stages, separate from protection.
+
+## Changing the folder while it is used
+
+This is for applications that embed MAP. The map server keeps the folders of its
+configuration.
+
+`CacheLocation` (`aowis/map/cache_location.h`) says which folder is used. All
+`MapTiles`, or all `TerrainData`, of an application get the same one. Then a new
+folder counts for all of them at once, and they share one access index; with an
+index each, a storage limit could never delete anything, because every other
+instance counts as another user of the folder.
+
+- Every operation takes the folder at its beginning and keeps it to its end.
+- `close(reason)` leaves no folder. Tiles then come from memory or the internet
+  and are not saved. Requests for terrain fail with the reason; terrain is never
+  downloaded to somewhere else.
+- A folder that is opened with `must_exist` is on a drive that can be away. It
+  is never created, and nothing is written once it has disappeared.
+
+`CacheMove` (`aowis/map/cache_move.h`) moves the files to another folder:
+
+1. It counts the files and checks the free space, including the reserve above.
+2. It copies while the folder stays in use. Every copy is written through to the
+   drive, read again, compared (SHA-256) and only then gets its name. On the same
+   file system files are linked instead, which takes no space.
+3. It copies what was added meanwhile, first without and then with new writers
+   waiting. Running downloads may finish first.
+4. The application remembers the new folder (`remember`), and everybody uses it.
+5. When nobody reads the old files any more, they are deleted.
+
+Aborting is possible until step 4 and deletes the copies. After a crash the
+application calls `discard()` (before step 4) or `finish()` (after it).
+`clear()` renames the folders of the providers first, so that they are gone at
+once, and then deletes them; `sweep()` does the rest after a crash. Offline terrain
+packages are moved, but not deleted by `clear()`. The access index moves along.
+
+A folder that another application uses is neither moved nor cleared.

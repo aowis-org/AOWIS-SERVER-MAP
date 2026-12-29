@@ -22,6 +22,8 @@
 namespace
 {
 constexpr int TileMemoryCacheMaximumCostKiB = 256 * 1024;
+constexpr int DefaultActiveDownloads = 32;
+constexpr int DefaultQueuedDownloads = 2048;
 constexpr int MaximumActiveDownloadsPerOrigin = 6;
 // A MAP upstream answers 202 while it acquires a tile itself; the download
 // then holds its slot for up to the cascade poll budget although it only
@@ -81,6 +83,17 @@ QString existingRasterTilePath(const QString &base_path)
     return {};
 }
 
+std::shared_ptr<Aowis::Map::CacheLocation> fixedCacheLocation(const QString &cache_base_directory)
+{
+    const QString base = QDir::cleanPath(cache_base_directory.trimmed().isEmpty()
+        ? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) : cache_base_directory);
+    const std::shared_ptr<Aowis::Map::CacheLocation> location =
+        std::make_shared<Aowis::Map::CacheLocation>(Aowis::Map::CacheLocationKind::Raster);
+    location->open(std::filesystem::path(
+        QDir(base).absoluteFilePath(QStringLiteral("maptiles")).toStdU16String()));
+    return location;
+}
+
 int tileMemoryCacheCostKiB(const QByteArray &data)
 {
     const qint64 rounded_cost = (qint64(data.size()) + 1023) / 1024;
@@ -128,7 +141,7 @@ bool parseCanonicalTileKey(const QString &key, QString *provider, int *zoom, int
 }
 
 MapTiles::MapTiles(QObject *parent)
-    : MapTiles(32, 2048, parent)
+    : MapTiles(DefaultActiveDownloads, DefaultQueuedDownloads, parent)
 {
 }
 
@@ -140,12 +153,20 @@ MapTiles::MapTiles(int maximum_active_downloads, int maximum_queued_downloads, Q
 
 MapTiles::MapTiles(const QString &cache_base_directory, int maximum_active_downloads,
                    int maximum_queued_downloads, QObject *parent)
+    : MapTiles(fixedCacheLocation(cache_base_directory), maximum_active_downloads,
+               maximum_queued_downloads, parent)
+{
+}
+
+MapTiles::MapTiles(const std::shared_ptr<Aowis::Map::CacheLocation> &cache_location, QObject *parent)
+    : MapTiles(cache_location, DefaultActiveDownloads, DefaultQueuedDownloads, parent)
+{
+}
+
+MapTiles::MapTiles(const std::shared_ptr<Aowis::Map::CacheLocation> &cache_location,
+                   int maximum_active_downloads, int maximum_queued_downloads, QObject *parent)
     : QObject(parent),
-      fscache_base(QDir::cleanPath(cache_base_directory.trimmed().isEmpty()
-                                      ? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-                                      : cache_base_directory)),
-      cache_access_index(std::filesystem::path(
-          QDir(this->fscache_base).absoluteFilePath(QStringLiteral("maptiles")).toStdU16String())),
+      cache_location(cache_location),
       network_manager(new QNetworkAccessManager(this)),
       tile_memory_cache(TileMemoryCacheMaximumCostKiB),
       maximum_active_downloads(qMax(1, maximum_active_downloads)),
@@ -165,64 +186,88 @@ MapTiles::~MapTiles()
     this->cache_write_pool.waitForDone();
 }
 
+Aowis::Map::CacheFolderUse MapTiles::cacheFolder() const
+{
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->read();
+    // While there is no folder the tiles in memory are all there is: keep them.
+    if (folder && folder->id != this->cache_folder_id)
+    {
+        if (this->cache_folder_id != 0)
+        {
+            ++this->cache_generation;
+            this->tile_memory_cache.clear();
+            this->permanent_cached_keys.clear();
+        }
+        this->provider_cache_paths.clear();
+        this->cache_folder_id = folder->id;
+    }
+    return folder;
+}
+
 Aowis::Map::CacheStorageStatistics MapTiles::cacheStorageStatistics() const
 {
-    return Aowis::Map::scanCacheStorage(std::filesystem::path(
-        QDir(this->fscache_base).absoluteFilePath(QStringLiteral("maptiles")).toStdU16String()),
-        Aowis::Map::CacheStorageKind::Raster);
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->read();
+    return Aowis::Map::scanCacheStorage(folder ? folder->tiles : std::filesystem::path(),
+                                        Aowis::Map::CacheStorageKind::Raster);
 }
 
 bool MapTiles::flushCacheAccessIndex()
 {
-    return this->cache_access_index.flush();
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->read();
+    return !folder || folder->index.flush();
 }
 
-std::string MapTiles::cacheStorageKey(const QString &tile_base_path) const
+std::string MapTiles::cacheStorageKey(const Aowis::Map::CacheFolder &folder, const QString &tile_base_path)
 {
-    const QDir root(QDir(this->fscache_base).absoluteFilePath(QStringLiteral("maptiles")));
+    const QDir root(QString::fromStdU16String(folder.tiles.generic_u16string()));
     const QString key = root.relativeFilePath(QFileInfo(tile_base_path).absoluteFilePath());
     return key.toUtf8().toStdString();
 }
 
-void MapTiles::recordCacheUse(const QString &tile_base_path) const
+void MapTiles::recordCacheUse(const Aowis::Map::CacheFolder &folder, const QString &tile_base_path)
 {
-    this->cache_access_index.recordAccess(cacheStorageKey(tile_base_path));
+    folder.index.recordAccess(cacheStorageKey(folder, tile_base_path));
 }
 
 bool MapTiles::setCacheStoragePolicy(const Aowis::Map::CacheStoragePolicy &policy)
 {
-    if (policy.maximum_bytes && !this->permanent_data_directory.isEmpty() &&
-        Aowis::Map::cacheStorageRootsOverlap(
-            std::filesystem::path(QDir(this->fscache_base).absoluteFilePath(QStringLiteral("maptiles")).toStdU16String()),
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->read();
+    if (folder && policy.maximum_bytes && !this->permanent_data_directory.isEmpty() &&
+        Aowis::Map::cacheStorageRootsOverlap(folder->tiles,
             std::filesystem::path(QDir(this->permanent_data_directory).absoluteFilePath(QStringLiteral("maptiles")).toStdU16String())))
         return false;
-    return this->cache_access_index.setStoragePolicy(Aowis::Map::CacheStorageKind::Raster, policy);
+    return this->cache_location->setStoragePolicy(policy);
 }
 
 Aowis::Map::CacheCleanupResult MapTiles::lastCacheCleanup() const
 {
-    return this->cache_access_index.lastCleanup();
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->read();
+    return folder ? folder->index.lastCleanup() : Aowis::Map::CacheCleanupResult();
 }
 
 std::string MapTiles::cacheProtectionNamespace(const QString &provider) const
 {
-    const QString path = providerCachePath(provider);
-    return path.isEmpty() ? std::string() : cacheStorageKey(path);
+    const Aowis::Map::CacheFolderUse folder = cacheFolder();
+    const QString path = folder ? providerCachePath(*folder, provider) : QString();
+    return path.isEmpty() ? std::string() : cacheStorageKey(*folder, path);
 }
 
 bool MapTiles::replaceCacheProtectionGroup(const Aowis::Map::CacheProtectionGroup &group)
 {
-    return this->cache_access_index.replaceProtectionGroup(Aowis::Map::CacheStorageKind::Raster, group);
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->tryWrite();
+    return folder && folder->index.replaceProtectionGroup(Aowis::Map::CacheStorageKind::Raster, group);
 }
 
 bool MapTiles::removeCacheProtectionGroup(const std::string &id)
 {
-    return this->cache_access_index.removeProtectionGroup(id);
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->tryWrite();
+    return folder && folder->index.removeProtectionGroup(id);
 }
 
 std::optional<std::vector<Aowis::Map::CacheProtectionGroup>> MapTiles::cacheProtectionGroups() const
 {
-    return this->cache_access_index.protectionGroups(Aowis::Map::CacheStorageKind::Raster);
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->read();
+    return folder ? folder->index.protectionGroups(Aowis::Map::CacheStorageKind::Raster) : std::nullopt;
 }
 
 void MapTiles::recordMemoryCacheUse(const QString &provider, int z, int x, int y,
@@ -232,15 +277,16 @@ void MapTiles::recordMemoryCacheUse(const QString &provider, int z, int x, int y
     // The selected provider variant is already resolved on any ordinary hit.
     // Do not call providerCachePath() or stat a tile on the RAM-hit path.
     const QString cache_path = this->provider_cache_paths.value(provider);
-    if (!cache_path.isEmpty())
-        recordCacheUse(rasterTileBasePath(cache_path, z, x, y));
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->read();
+    if (!cache_path.isEmpty() && folder && folder->id == this->cache_folder_id)
+        recordCacheUse(*folder, rasterTileBasePath(cache_path, z, x, y));
 }
 
 void MapTiles::setPermanentDataDirectory(const QString &directory)
 {
     // Stop eviction before mounting an overlapping permanent directory.
-    if (!directory.isEmpty() && Aowis::Map::cacheStorageRootsOverlap(
-        std::filesystem::path(QDir(this->fscache_base).absoluteFilePath(QStringLiteral("maptiles")).toStdU16String()),
+    const Aowis::Map::CacheFolderUse folder = this->cache_location->read();
+    if (!directory.isEmpty() && folder && Aowis::Map::cacheStorageRootsOverlap(folder->tiles,
         std::filesystem::path(QDir(directory).absoluteFilePath(QStringLiteral("maptiles")).toStdU16String())))
         setCacheStoragePolicy({});
     ++this->cache_generation;
@@ -389,7 +435,7 @@ QString MapTiles::domainRandomizer(const QString &url) const
           subdomains.at(QRandomGenerator::global()->bounded(subdomains.size())));
 }
 
-QString MapTiles::providerCachePath(const QString &provider) const
+QString MapTiles::providerCachePath(const Aowis::Map::CacheFolder &folder, const QString &provider) const
 {
     const QHash<QString, Aowis::Map::MapProvider>::const_iterator source =
         this->configured_providers.constFind(provider);
@@ -398,8 +444,7 @@ QString MapTiles::providerCachePath(const QString &provider) const
         this->provider_cache_paths.constFind(provider);
     if (existing != this->provider_cache_paths.cend()) return existing.value();
 
-    const QString base_path = QDir(this->fscache_base).filePath(
-        QStringLiteral("maptiles/%1").arg(provider));
+    const QString base_path = QDir(QString::fromStdU16String(folder.tiles.generic_u16string())).filePath(provider);
     const QByteArray fingerprint = QCryptographicHash::hash(
         source->url_template.toUtf8(), QCryptographicHash::Sha256).toHex();
     QFile marker(QDir(base_path).filePath(QStringLiteral(".upstream-url.sha256")));
@@ -412,7 +457,7 @@ QString MapTiles::providerCachePath(const QString &provider) const
         selected_path = QDir(base_path).filePath(
             QStringLiteral("variants/%1").arg(QString::fromLatin1(fingerprint.left(16))));
     }
-    else if (recorded.isEmpty() && QDir().mkpath(base_path))
+    else if (recorded.isEmpty() && folder.present() && QDir().mkpath(base_path))
     {
         // Existing pre-fingerprint caches are kept as the initial variant.
         QSaveFile new_marker(marker.fileName());
@@ -479,6 +524,7 @@ MapTiles::TileRequestResult MapTiles::getTile(const QString &provider, int z, in
     }
 
     const QString canonical_key = canonicalTileKey(provider, z, wrapped_x, y);
+    const Aowis::Map::CacheFolderUse folder = cacheFolder();
     // Unknown permanent files still take precedence over the ordinary RAM
     // cache. Only bypass that lookup when no permanent directory is set or
     // this key has already been verified as a permanent tile.
@@ -493,8 +539,8 @@ MapTiles::TileRequestResult MapTiles::getTile(const QString &provider, int z, in
         }
     }
 
-    const QString cache_path = providerCachePath(provider);
-    const QString tile_base_path = rasterTileBasePath(cache_path, z, wrapped_x, y);
+    const QString tile_base_path = folder
+        ? rasterTileBasePath(providerCachePath(*folder, provider), z, wrapped_x, y) : QString();
     const Aowis::Map::MapProvider selected_provider = this->configured_providers.value(provider);
 
     if (!this->permanent_data_directory.isEmpty())
@@ -525,13 +571,14 @@ MapTiles::TileRequestResult MapTiles::getTile(const QString &provider, int z, in
     const QByteArray *memory_tile = this->tile_memory_cache.object(canonical_key);
     if (memory_tile != nullptr && !memory_tile->isEmpty())
     {
-        recordCacheUse(tile_base_path);
+        if (folder) recordCacheUse(*folder, tile_base_path);
         return { TileRequestStatus::Ready, *memory_tile };
     }
 
+    if (folder)
     {
         const Aowis::Map::CacheAccessIndex::PayloadLease lease =
-            this->cache_access_index.leasePayload(cacheStorageKey(tile_base_path));
+            folder->index.leasePayload(cacheStorageKey(*folder, tile_base_path));
         QFile file(existingRasterTilePath(tile_base_path));
         if (!file.fileName().isEmpty() && file.open(QIODevice::ReadOnly))
         {
@@ -540,7 +587,7 @@ MapTiles::TileRequestResult MapTiles::getTile(const QString &provider, int z, in
             {
                 this->tile_memory_cache.insert(
                     canonical_key, new QByteArray(data), tileMemoryCacheCostKiB(data));
-                recordCacheUse(tile_base_path);
+                recordCacheUse(*folder, tile_base_path);
                 return { TileRequestStatus::Ready, data };
             }
         }
@@ -555,6 +602,7 @@ MapTiles::TileRequestResult MapTiles::getTile(const QString &provider, int z, in
         return { TileRequestStatus::InvalidRequest, {} };
     QueuedDownload download;
     download.tile_path = tile_base_path;
+    download.folder_id = folder ? folder->id : 0;
     download.canonical_key = canonical_key;
     download.response_key = key;
     download.source_fingerprint = rasterSourceFingerprint(provider);
@@ -642,6 +690,7 @@ MapTiles::TileRequestResult MapTiles::getTileForHttp(
         return { TileRequestStatus::InvalidRequest, {} };
     const int wrapped_x = positiveModulo(x, tile_count);
     const QString canonical_key = canonicalTileKey(provider, z, wrapped_x, y);
+    const Aowis::Map::CacheFolderUse folder = cacheFolder();
 
     // Known permanent tiles and ordinary RAM hits can return immediately.
     if (this->permanent_data_directory.isEmpty() ||
@@ -673,9 +722,13 @@ MapTiles::TileRequestResult MapTiles::getTileForHttp(
             recordMemoryCacheUse(provider, z, wrapped_x, y, canonical_key);
             return { TileRequestStatus::Ready, *cached };
         }
-        const QString tile_base_path = rasterTileBasePath(providerCachePath(provider), z, wrapped_x, y);
-        lease = this->cache_access_index.leasePayload(cacheStorageKey(tile_base_path));
-        read_path = existingRasterTilePath(tile_base_path);
+        if (folder)
+        {
+            const QString tile_base_path =
+                rasterTileBasePath(providerCachePath(*folder, provider), z, wrapped_x, y);
+            lease = folder->index.leasePayload(cacheStorageKey(*folder, tile_base_path));
+            read_path = existingRasterTilePath(tile_base_path);
+        }
     }
 
     // Missing files follow the established download/coverage path unchanged.
@@ -706,7 +759,7 @@ MapTiles::TileRequestResult MapTiles::getTileForHttp(
     const quint64 generation = this->cache_generation;
     QFutureWatcher<QByteArray> *watcher = new QFutureWatcher<QByteArray>(this);
     connect(watcher, &QFutureWatcher<QByteArray>::finished, this,
-            [this, watcher, read_key, canonical_key, generation, permanent, provider, z, wrapped_x, y, file_size, cascade_trace, read_path, lease]()
+            [this, watcher, read_key, canonical_key, generation, permanent, provider, z, wrapped_x, y, file_size, cascade_trace, read_path, folder, lease]()
     {
         // The captured lease survives the worker and completion callback.
         (void)lease;
@@ -719,7 +772,7 @@ MapTiles::TileRequestResult MapTiles::getTileForHttp(
             this->tile_memory_cache.insert(canonical_key,
                 new QByteArray(data), tileMemoryCacheCostKiB(data));
             if (permanent) this->permanent_cached_keys.insert(canonical_key);
-            else recordCacheUse(read_path.left(read_path.lastIndexOf(QLatin1Char('.'))));
+            else recordCacheUse(*folder, read_path.left(read_path.lastIndexOf(QLatin1Char('.'))));
             for (const QString &response_key : request_keys) emit tileReady(response_key, data);
             return;
         }
@@ -745,9 +798,10 @@ MapTiles::TileRequestResult MapTiles::getTileForHttp(
                 emit tileFailed(response_key, TileFailureReason::UpstreamError);
         }
     });
-    watcher->setFuture(QtConcurrent::run(&this->cache_read_pool, [read_path, file_size, lease]()
+    watcher->setFuture(QtConcurrent::run(&this->cache_read_pool, [read_path, file_size, folder, lease]()
     {
         (void)lease;
+        (void)folder;
         QFile file(read_path);
         if (!file.open(QIODevice::ReadOnly)) return QByteArray();
         // An externally modified file can grow after admission; cap the actual
@@ -768,8 +822,11 @@ int MapTiles::prepareTileDeletion(const QString &provider, int zoom, int tile_x_
     if (zoom < 0 || zoom > 30 || tile_x_min > tile_x_max ||
         tile_y_min > tile_y_max)
         return -1;
-    const QString cache_path = providerCachePath(provider);
-    if (cache_path.isEmpty()) return -1;
+    if (!this->configured_providers.contains(provider)) return -1;
+    (void)cacheFolder();
+    plan->folder = this->cache_location->tryWrite();
+    if (!plan->folder || plan->folder->id != this->cache_folder_id) return -2;
+    const QString cache_path = providerCachePath(*plan->folder, provider);
 
     const int tile_count = 1 << zoom;
     const int bounded_y_min = qMax(0, tile_y_min);
@@ -907,8 +964,8 @@ MapTiles::TileDeletionOutcome MapTiles::removeTileFiles(const TileDeletionPlan &
                 continue;
 
             const QString tile_path = x_directory.filePath(tile_file_name);
-            const Aowis::Map::CacheAccessIndex::PayloadLease lease = this->cache_access_index.leasePayload(
-                cacheStorageKey(tile_path.left(tile_path.lastIndexOf(QLatin1Char('.')))));
+            const Aowis::Map::CacheAccessIndex::PayloadLease lease = plan.folder->index.leasePayload(
+                cacheStorageKey(*plan.folder, tile_path.left(tile_path.lastIndexOf(QLatin1Char('.')))));
             if (!QFile::remove(tile_path))
             {
                 qWarning() << "Failed to delete cached tile:" << tile_path;
@@ -1213,6 +1270,14 @@ void MapTiles::attemptMapTileDownload(const QueuedDownload &download, int source
         // disk worker is busy. Disk publication still finishes before tileReady.
         this->tile_memory_cache.insert(download.canonical_key,
             new QByteArray(data), tileMemoryCacheCostKiB(data));
+        // Not while files are being moved, and not into another folder than the
+        // one the path was made for.
+        const Aowis::Map::CacheFolderUse folder = this->cache_location->tryWrite();
+        if (!folder || folder->id != download.folder_id)
+        {
+            for (const QString &response_key : response_keys) emit tileReady(response_key, data);
+            return;
+        }
         ++this->pending_cache_writes;
         this->pending_cache_write_bytes += qint64(data.size());
         this->cache_writes_pending_keys.insert(download.canonical_key);
@@ -1245,17 +1310,18 @@ void MapTiles::attemptMapTileDownload(const QueuedDownload &download, int source
             watcher->deleteLater();
         });
         watcher->setFuture(QtConcurrent::run(&this->cache_write_pool,
-            [this, data, tile_path = download.tile_path, write_state]()
+            [folder, data, tile_path = download.tile_path, write_state]()
         {
             QMutexLocker locker(&write_state->mutex);
             if (write_state->invalidated.load(std::memory_order_acquire))
                 return true; // deletion intentionally discarded persistence
+            if (!folder->present()) return false; // the drive has just disappeared
             const Aowis::Map::CacheAccessIndex::PayloadLease lease =
-                this->cache_access_index.leasePayload(cacheStorageKey(tile_path));
+                folder->index.leasePayload(cacheStorageKey(*folder, tile_path));
             const bool saved = MapTiles::saveMapTile(data, tile_path);
             if (saved)
-                this->cache_access_index.recordPublished(cacheStorageKey(tile_path),
-                                                         std::uint64_t(data.size()));
+                folder->index.recordPublished(cacheStorageKey(*folder, tile_path),
+                                              std::uint64_t(data.size()));
             return saved;
         }));
     });

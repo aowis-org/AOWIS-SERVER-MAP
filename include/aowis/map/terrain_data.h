@@ -2,6 +2,7 @@
 #define AOWIS_MAP_TERRAIN_DATA_H
 
 #include <aowis/map/terrain_tile.h>
+#include <aowis/map/cache_location.h>
 #include <aowis/map/cache_storage.h>
 #include <aowis/map/map_cascade_config.h>
 #include <aowis/map/cascade_upstream_health.h>
@@ -145,6 +146,10 @@ public:
         QString coverage_profile;
         DownloadCoverage download_coverage;
         MapCascadeConfig cascade;
+        // Used instead of cache_base_directory and cache_directory. The application may change
+        // its folder at any time. Not available is an answer, not a failure of
+        // initialize().
+        std::shared_ptr<CacheLocation> cache_location;
     };
 
     struct StoragePaths
@@ -172,6 +177,7 @@ public:
     bool isEnabled() const;
     bool isInitialized() const;
     bool isRemoteFetchEnabled() const;
+    // Empty while the cache location has no folder.
     StoragePaths storagePaths() const;
     // Disk scan: run off the event-loop thread. Permanent packages are excluded.
     TerrainCacheStorageStatistics cacheStorageStatistics() const;
@@ -278,17 +284,30 @@ private:
     // maximum normalized zoom (the tier governing native-resolution data).
     bool permitsGridAcquisition(const TerrainAnalysisGridRequest &request) const;
     static QString resolveCacheDirectory(const Config &config);
+    // The folder during one operation, and where its parts are. Without a
+    // folder it is false.
+    struct Storage
+    {
+        CacheFolderUse folder;
+        StoragePaths paths;
+        explicit operator bool() const { return bool(this->folder); }
+    };
+    Storage storage(const CacheFolderUse &folder) const;
+    QString storageProblem() const;
+    static QString normalizedTilePath(const Storage &storage, const QString &dataset,
+                                      const TerrainTileAddress &address);
     bool ensureStorageDirectory(const QString &path, const QString &description,
                                 QString *error_message) const;
-    bool ensureNormalizedTileDirectory(const QString &path, QString *error_message) const;
-    TerrainTileLookupResult readNormalizedTile(const QString &dataset,
+    bool ensureNormalizedTileDirectory(const Storage &storage, const QString &path,
+                                       QString *error_message) const;
+    TerrainTileLookupResult readNormalizedTile(const Storage &storage, const QString &dataset,
                                                const TerrainTileAddress &address) const;
     TerrainProviderFetchResult fetchNormalizedFromUpstreams(
-        const QString &dataset, const TerrainTileAddress &address,
+        const Storage &storage, const QString &dataset, const TerrainTileAddress &address,
         const std::shared_ptr<std::atomic_bool> &cancel_requested,
         const QByteArray &cascade_trace, bool *upstream_busy,
         TerrainCascadePoll *poll = nullptr) const;
-    TerrainTileLookupResult fetchAndStoreNormalizedTile(const QString &dataset,
+    TerrainTileLookupResult fetchAndStoreNormalizedTile(const Storage &storage, const QString &dataset,
                                                         const TerrainTileAddress &address,
                                                         bool allow_remote_fetch) const;
 
@@ -301,12 +320,8 @@ private:
     mutable CascadeUpstreamHealth upstream_health;
     std::atomic_uint64_t cascade_cancel_generation{0};
     mutable std::atomic_int cascade_active{0};
-    StoragePaths storage_paths;
-    std::unique_ptr<CacheAccessIndex> cache_access_index;
-    std::string cacheStorageKey(const QString &path) const;
-    CacheAccessIndex::PayloadLease leaseCachePayload(const QString &path) const;
-    void recordCacheUse(const QString &path) const;
-    void recordCachePublished(const QString &path, std::uint64_t bytes) const;
+    std::shared_ptr<CacheLocation> cache_location;
+    static std::string cacheStorageKey(const Storage &storage, const QString &path);
     std::vector<std::unique_ptr<TerrainProvider>> providers;
     mutable QMutex normalized_directory_mutex;
     bool initialized = false;

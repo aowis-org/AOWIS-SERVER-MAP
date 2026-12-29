@@ -117,7 +117,9 @@ CacheStorageStatistics scanCacheStorage(const std::filesystem::path &root,
 class CacheAccessIndex final
 {
 public:
-    explicit CacheAccessIndex(const std::filesystem::path &root);
+    // With root_must_exist the root is never created: a folder on a drive that
+    // is away must not appear again on the disk below its mount point.
+    explicit CacheAccessIndex(const std::filesystem::path &root, bool root_must_exist = false);
     ~CacheAccessIndex();
     CacheAccessIndex(const CacheAccessIndex &) = delete;
     CacheAccessIndex &operator=(const CacheAccessIndex &) = delete;
@@ -132,6 +134,9 @@ public:
     CacheCleanupResult lastCleanup() const;
     // Synchronous maintenance for tests/administration; call on a worker.
     CacheCleanupResult cleanupNow();
+    // Whether another cooperating MAP instance uses the root, for example a
+    // second application. Waits for current maintenance; call on a worker.
+    bool usedElsewhere() const;
 
     // Persistent protection, not best-effort access hints. A successful
     // replace atomically replaces all ranges in a named group. An empty
@@ -161,6 +166,10 @@ private:
     class Impl;
     std::unique_ptr<Impl> impl;
 };
+
+// Adds the last-use hints and protection groups of one root to those of another,
+// whose files were copied from it. True as well when there is nothing to add.
+bool mergeCacheAccessIndex(const std::filesystem::path &from, const std::filesystem::path &to);
 
 } // namespace Aowis::Map
 #endif
